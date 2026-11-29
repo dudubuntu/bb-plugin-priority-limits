@@ -14,6 +14,8 @@ decisions for a day before anything is blocked.
 
 - **P0–P9 priority** per thread, project, section, title pattern, pinned state,
   or origin plugin. First matching rule wins; a per-thread override always wins.
+  Threads that match no rule use a visible, editable default tier, so ordinary
+  chats can sit above or below a section on the same ladder.
 - **Same limits as the builtin**: global limit, per-host overrides, and an
   automatic host limit of one thread per available processor.
 - **Safe admission**: global and per-host capacity, ranked waiters, FIFO inside

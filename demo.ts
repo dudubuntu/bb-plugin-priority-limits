@@ -12,11 +12,11 @@ export const DEMO_STATE: State = {
       { hostId: "host_build", limit: 8 },
       { hostId: "host_mac", limit: 6 },
     ],
-    defaultPriority: 5,
+    defaultPriority: 2,
     aging: { enabled: true, afterMinutes: 20, step: 1, minTier: 0 },
     rules: [
       { id: "rl_demo_urgent", enabled: true, priority: 1, label: "Urgent ops", match: { sectionIds: ["sec_urgent"] } },
-      { id: "rl_demo_launch", enabled: true, priority: 2, label: "Product launch", match: { sectionIds: ["sec_launch"] } },
+      { id: "rl_demo_launch", enabled: true, priority: 4, label: "Product launch", match: { sectionIds: ["sec_launch"] } },
       { id: "rl_demo_tests", enabled: true, priority: 9, label: "Tests and batches", match: { titlePattern: "test|batch" } },
     ],
     overrides: { thr_demo_incident: 0 },

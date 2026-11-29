@@ -623,6 +623,7 @@ export default async function plugin(bb: BbPluginApi) {
     "bb priority status [--json]",
     "bb priority on | off",
     "bb priority mode enforce | shadow",
+    "bb priority default [<0-9|P0..P9>]",
     "bb priority set thread|project|section <id> <0-9|P0..P9> [--label TEXT]",
     "bb priority unset thread <id>",
     "bb priority rules list",
@@ -699,6 +700,15 @@ export default async function plugin(bb: BbPluginApi) {
           if (subcommand !== "enforce" && subcommand !== "shadow") return fail("Mode must be enforce or shadow.");
           await saveConfiguration({ ...config, mode: subcommand }, "cli");
           return emit({ mode: config.mode }, `Mode: ${config.mode}`, options);
+        }
+        case "default": {
+          if (subcommand === undefined) {
+            return emit({ defaultPriority: config.defaultPriority }, `Default priority: P${config.defaultPriority}`, options);
+          }
+          const priority = parsePriorityArg(subcommand);
+          if (priority === null) return fail("Default priority must be 0-9 or P0..P9.");
+          await saveConfiguration({ ...config, defaultPriority: priority }, "cli");
+          return emit({ defaultPriority: priority }, `Default priority: P${priority}`, options);
         }
         case "set": {
           const [scope, id, value] = [subcommand, rest[0], rest[1]];

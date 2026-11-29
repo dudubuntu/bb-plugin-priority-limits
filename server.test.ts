@@ -192,6 +192,10 @@ describe("harness: message.dispatch", () => {
     expect(mode.stdout).toContain("shadow");
     const set = await cli(["set", "thread", "thr_me", "P0"]);
     expect(set.stdout).toContain("P0");
+    const def = await cli(["default", "P2"]);
+    expect(def.stdout).toContain("P2");
+    const after = await cli(["status", "--json"]);
+    expect(JSON.parse(after.stdout)).toMatchObject({ config: { defaultPriority: 2 } });
     const next = await cli(["next", "--limit", "3", "--json"]);
     expect(next.exitCode).toBe(0);
     expect(Array.isArray(JSON.parse(next.stdout))).toBe(true);

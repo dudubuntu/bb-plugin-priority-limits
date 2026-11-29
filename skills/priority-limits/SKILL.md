@@ -22,6 +22,7 @@ long-waiting thread so low-priority work cannot starve.
 | `bb priority status [--json]` | Limits, mode, rule count, queue size. |
 | `bb priority on \| off` | Enable/disable priority scheduling (when off, only legacy limits apply). |
 | `bb priority mode enforce \| shadow` | Switch mode. Shadow logs decisions but blocks nothing. |
+| `bb priority default <0..9> \| P0..P9` | Set the tier for threads that match no rule. |
 | `bb priority set thread <id> P0..P9` | Fast per-thread override — remember this wins over all rules. |
 | `bb priority set project <id> <n> [--label TEXT]` | Rule for a project. |
 | `bb priority set section <id> <n> [--label TEXT]` | Rule for a section. |

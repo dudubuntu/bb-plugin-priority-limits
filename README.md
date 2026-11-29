@@ -47,7 +47,7 @@ For a thread at dispatch time:
 
 1. `overrides[thread.id]` (set with `bb priority set thread …`), otherwise
 2. the **first enabled rule** whose `match` is satisfied, otherwise
-3. `defaultPriority` (P5).
+3. `defaultPriority` (P5; set with `bb priority default P2`).
 
 Inside one rule, all set fields are ANDed; several ids inside one field are
 ORed. Rule order in `bb priority rules list` is the only specificity — there
@@ -91,6 +91,7 @@ On every `message.dispatch`:
 bb priority status                       # limits, mode, rules, queue
 bb priority on | off
 bb priority mode enforce | shadow
+bb priority default P2                   # tier for threads that match no rule
 
 bb priority set thread thr_abc P1
 bb priority set project proj_site P3 --label "Marketing site"

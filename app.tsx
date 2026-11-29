@@ -485,6 +485,14 @@ function RulesTab({ state, mutate, rpc, setTab }: {
     });
   };
 
+  const ladder: { key: string; tier: number; label: string; isDefault: boolean; order: number }[] = [
+    ...state.config.rules.map((rule, index) => ({
+      key: rule.id, tier: rule.priority, label: ruleSummary(rule, state), isDefault: false, order: index,
+    })),
+    { key: "default", tier: state.config.defaultPriority, label: "Все остальные чаты", isDefault: true, order: 9999 },
+  ].filter((entry) => entry.isDefault || state.config.rules.find((rule) => rule.id === entry.key)?.enabled !== false)
+    .sort((a, b) => a.tier - b.tier || (a.isDefault ? 1 : 0) - (b.isDefault ? 1 : 0) || a.order - b.order);
+
   return (
     <div className="space-y-3">
       <div className="flex items-center justify-between gap-2">
@@ -493,6 +501,37 @@ function RulesTab({ state, mutate, rpc, setTab }: {
           <p className="text-[11px] text-muted-foreground">Срабатывает первое подходящее правило. Меньше число — раньше запуск.</p>
         </div>
         <Button size="sm" className={tap} onClick={() => openForm("section")}>+ Добавить правило</Button>
+      </div>
+
+      <div className="rounded-xl border border-border bg-card p-3">
+        <div className="mb-2 flex items-center justify-between gap-2">
+          <div>
+            <h4 className="text-xs font-semibold">Порядок запуска</h4>
+            <p className="text-[10px] text-muted-foreground">Кто получит слот раньше. Меньше число — выше.</p>
+          </div>
+        </div>
+        <div className="space-y-1">
+          {ladder.map((entry) => (
+            <div key={entry.key} className={cn("flex items-center gap-2 rounded-md px-2 py-1.5", entry.isDefault && "border border-dashed border-border bg-muted/30")}>
+              <PriorityBadge tier={entry.tier} compact />
+              <span className="min-w-0 flex-1 break-words text-xs">{entry.label}</span>
+              {entry.isDefault ? (
+                <label className="flex shrink-0 items-center gap-1 text-[10px] text-muted-foreground">
+                  по умолчанию
+                  <select
+                    aria-label="Приоритет по умолчанию для остальных чатов"
+                    value={entry.tier}
+                    onChange={(event) => void mutate("setConfiguration", { ...state.config, defaultPriority: Number(event.target.value) }).catch(() => undefined)}
+                    className={cn(tap, "rounded-md border border-input bg-background px-1.5 text-[11px] text-foreground", focus)}
+                  >
+                    {PRIORITY_LABELS.map((_, tier) => <option key={tier} value={tier}>P{tier}</option>)}
+                  </select>
+                </label>
+              ) : null}
+            </div>
+          ))}
+        </div>
+        <p className="mt-2 text-[10px] text-muted-foreground">Строка «Все остальные чаты» — приоритет для тредов, которые не попали ни в одно правило.</p>
       </div>
 
       {formOpen ? (
