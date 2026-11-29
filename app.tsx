@@ -859,10 +859,25 @@ function SettingsPage() {
   );
 }
 
+function PanelPage() {
+  return (
+    <div className="h-full min-h-0 flex-1 overflow-y-auto">
+      <SettingsPage />
+    </div>
+  );
+}
+
 export default definePluginApp((app) => {
   app.slots.settingsSection({
     id: "priority-limits",
     title: "Приоритеты",
     component: SettingsPage,
+  });
+  app.slots.navPanel({
+    id: "priority",
+    title: "Priority Concurrency",
+    icon: "SlidersHorizontal",
+    path: "priority",
+    component: PanelPage,
   });
 });

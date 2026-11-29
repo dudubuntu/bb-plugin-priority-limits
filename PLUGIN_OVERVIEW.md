@@ -26,9 +26,10 @@ decisions for a day before anything is blocked.
 - **Explainability**: `bb priority explain <thread>` shows the base tier, aging
   boost, matched rule, limiting resource, free slots, and how many threads are
   ahead.
-- **A Settings UI**: switch between Limits / Shadow / Enforce, edit limits and
-  hosts, build rules with project and section pickers, inspect the live queue,
-  and search a thread by title.
+- **A Settings UI and a sidebar entry**: switch between Limits / Shadow /
+  Enforce, edit limits and hosts, build rules with project and section pickers,
+  inspect the live queue, and search a thread by title. The same page opens from
+  the left navigation rail.
 - **A CLI and a bundled skill**: the same controls from an agent chat.
 
 ## How it works
