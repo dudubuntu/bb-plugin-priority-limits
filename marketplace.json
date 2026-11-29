@@ -1,0 +1,18 @@
+{
+  "$schema": "https://getbb.app/schemas/marketplace.schema.json",
+  "schemaVersion": 1,
+  "name": "priority-concurrency",
+  "displayName": "Priority Concurrency",
+  "description": "Priority-aware concurrency limits for BB.",
+  "plugins": [
+    {
+      "id": "priority-limits",
+      "displayName": "Priority Concurrency",
+      "description": "Starts urgent threads first when concurrency limits are full. Set P0–P9 rules for a thread, project, section, title, or origin plugin; aging lifts long waiters so background work still runs. Every decision is explainable, and shadow mode logs what would happen before anything waits.",
+      "icon": { "url": "./assets/icon.svg" },
+      "tags": ["concurrency", "priority", "queue", "scheduling", "limits", "threads", "aging", "shadow-mode"],
+      "author": { "name": "Denis", "github": "dudubuntu", "url": "https://github.com/dudubuntu" },
+      "source": { "git": { "url": "https://github.com/dudubuntu/bb-plugin-priority-limits.git", "range": "^0.2.0" } }
+    }
+  ]
+}
