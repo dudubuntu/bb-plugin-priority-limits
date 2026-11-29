@@ -16,7 +16,7 @@ the only limiter.
 From a Git repository:
 
 ```bash
-bb plugin install git:https://github.com/<owner>/bb-plugin-priority-limits.git@^0.2.0
+bb plugin install git:https://github.com/dudubuntu/bb-plugin-priority-limits.git@^0.2.0
 bb plugin list
 bb priority status
 ```

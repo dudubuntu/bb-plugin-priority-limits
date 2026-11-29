@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-priority-limits",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "scripts": {
     "test": "vitest run",
@@ -52,5 +52,11 @@
     "vaul": "^1.1.2",
     "vitest": "^3.2.7",
     "@get-bb/plugin-sdk": "0.6.157"
-  }
+  },
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/dudubuntu/bb-plugin-priority-limits.git"
+  },
+  "homepage": "https://github.com/dudubuntu/bb-plugin-priority-limits"
 }
