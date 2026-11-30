@@ -531,7 +531,40 @@ function RulesTab({ state, mutate, rpc, setTab }: {
             </div>
           ))}
         </div>
-        <p className="mt-2 text-[10px] text-muted-foreground">Строка «Все остальные чаты» — приоритет для тредов, которые не попали ни в одно правило.</p>
+        <details className="mt-2 rounded-md border border-dashed border-border px-2 py-1.5">
+          <summary className={cn("flex min-h-11 cursor-pointer items-center text-[11px] text-muted-foreground", focus)}>
+            Индивидуальные: {state.overrideStats.total} · из них P0: {state.overrideStats.byTier.P0 ?? 0}
+          </summary>
+          <p className="pb-1 text-[10px] text-muted-foreground">
+            Thread-оверрайды бьют правила и дефолт. Смотри <code>bb priority overrides</code>.
+          </p>
+        </details>
+        <div className="mt-2 space-y-2 border-t border-border pt-2">
+          <div className="flex flex-wrap items-center gap-2 text-[11px]">
+            <span className="font-medium">Старение:</span>
+            <span className="text-muted-foreground">{state.config.aging.afterMinutes} мин · шаг {state.config.aging.step} · не ниже P{state.config.aging.minTier}</span>
+            <label className="flex items-center gap-1 text-muted-foreground">
+              пол
+              <select
+                aria-label="Пол старения (не ниже)"
+                value={state.config.aging.minTier}
+                onChange={(event) => void mutate("setConfiguration", {
+                  ...state.config,
+                  aging: { ...state.config.aging, minTier: Number(event.target.value) },
+                }).catch(() => undefined)}
+                className={cn(tap, "rounded-md border border-input bg-background px-1.5 text-[11px] text-foreground", focus)}
+              >
+                {PRIORITY_LABELS.map((_, tier) => <option key={tier} value={tier}>P{tier}</option>)}
+              </select>
+            </label>
+          </div>
+          <p className="text-[10px] text-muted-foreground">Строка «Все остальные чаты» — приоритет для тредов, которые не попали ни в одно правило.</p>
+          {state.config.aging.minTier === 0 && state.config.defaultPriority <= 2 ? (
+            <p className="rounded-md border border-amber-500/30 bg-amber-500/10 px-2 py-1.5 text-[10px] text-amber-700 dark:text-amber-400">
+              Все старые треды доходят до P0; поставь пол P2, чтобы секции не обгоняли обычные чаты.
+            </p>
+          ) : null}
+        </div>
       </div>
 
       {formOpen ? (
@@ -652,20 +685,34 @@ function RulesTab({ state, mutate, rpc, setTab }: {
 }
 
 function QueueTab({ state, setTab }: { state: State; setTab: (tab: Tab) => void }) {
-  const waiting = state.ranked;
+  const waiting = state.queuedByThread;
   const globalLimit = state.config.globalLimit;
+  const saturation = state.saturation;
   const hostSummary = state.hosts
     .filter((host) => state.running.some((entry) => entry.hostId === host.id))
     .map((host) => `${host.name} ${state.running.filter((entry) => entry.hostId === host.id).length}/${host.effectiveLimit}`)
     .join(" · ");
+  const tierById = new Map(state.ranked.map((row) => [row.threadId, row]));
+  const reasonById = new Map(state.ranked.map((row) => [row.threadId, row.reasonHuman]));
   return (
     <div className="space-y-4">
       <div className="flex items-center justify-between gap-2">
         <h3 className="text-sm font-semibold">Очередь</h3>
-        <span className="text-[11px] text-muted-foreground">{state.running.length} запущено · {waiting.length} ждёт</span>
+        <span className="text-[11px] text-muted-foreground">
+          {state.running.length} запущено · {state.queuedThreads} тредов / {state.queuedMessages} сообщений
+        </span>
       </div>
 
-      <Section title="Ждут запуска" hint="Первый в списке стартует следующим.">
+      {saturation.banner === null ? null : (
+        <div role="status" className="rounded-xl border border-amber-500/40 bg-amber-500/10 p-3 text-xs">
+          <p className="font-medium text-amber-800 dark:text-amber-300">{saturation.banner}</p>
+          <p className="mt-1 text-[11px] text-muted-foreground">
+            Ресурс: {saturation.resource} · свободно {saturation.free} · в ошибке {saturation.errorThreads}
+          </p>
+        </div>
+      )}
+
+      <Section title="Ждут слота" hint="Одна строка — один тред. Сообщения вторичным счётчиком.">
         <div className="overflow-hidden rounded-xl border border-border bg-card">
           {waiting.length === 0 ? (
             <div className="space-y-2 p-4">
@@ -674,22 +721,41 @@ function QueueTab({ state, setTab }: { state: State; setTab: (tab: Tab) => void 
                 <p className="text-[11px] text-muted-foreground">В тени очередь может быть пустой: строки держит builtin. Плагин показывает все ожидающие строки, если SDK это позволяет.</p>
               ) : null}
             </div>
-          ) : waiting.map((row, index) => (
-            <div key={row.threadId} className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 last:border-b-0">
-              <span className="w-6 shrink-0 font-mono text-[11px] text-muted-foreground">#{index + 1}</span>
-              <PriorityBadge tier={row.effective} compact />
-              <div className="min-w-0 flex-1">
-                <span className="block truncate text-xs">{row.title}</span>
-                <span className="block truncate text-[11px] text-muted-foreground">
-                  {row.sectionName ?? row.projectName ?? row.hostName ?? "без секции"} · {waitText(row.waitMinutes)}
-                </span>
-                <span className="block truncate text-[10px] text-muted-foreground">{row.reasonHuman}</span>
+          ) : waiting.map((row, index) => {
+            const ranked = tierById.get(row.threadId);
+            return (
+              <div key={row.threadId} className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 last:border-b-0">
+                <span className="w-6 shrink-0 font-mono text-[11px] text-muted-foreground">#{index + 1}</span>
+                <PriorityBadge tier={ranked?.effective ?? state.config.defaultPriority} compact />
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate text-xs">{row.title}</span>
+                  <span className="block truncate text-[11px] text-muted-foreground">
+                    {row.sectionName ?? row.hostName ?? "без секции"} · {waitText(row.waitMinutes)} · {row.messages} сообщ.
+                  </span>
+                  <span className="block truncate text-[10px] text-muted-foreground">{reasonById.get(row.threadId) ?? "Ждёт слот"}</span>
+                </div>
+                <button type="button" className={cn(tap, "shrink-0 px-1 text-[11px] text-muted-foreground hover:text-foreground", focus)} onClick={() => setTab("explain")}>Разобрать</button>
               </div>
-              <button type="button" className={cn(tap, "shrink-0 px-1 text-[11px] text-muted-foreground hover:text-foreground", focus)} onClick={() => setTab("explain")}>Разобрать</button>
-            </div>
-          ))}
+            );
+          })}
         </div>
       </Section>
+
+      {state.errorQueued.length > 0 ? (
+        <Section title="Не запустятся без retry" hint="Треды в статусе error: пока не ретрайны, слот не займут.">
+          <div className="overflow-hidden rounded-xl border border-border bg-card">
+            {state.errorQueued.map((row) => (
+              <div key={row.threadId} className="flex flex-wrap items-center gap-2 border-b border-border px-3 py-2 last:border-b-0">
+                <span className="rounded-md border border-destructive/30 bg-destructive/15 px-2 py-1 text-[10px] text-destructive">ОШИБКА</span>
+                <div className="min-w-0 flex-1">
+                  <span className="block truncate text-xs">{row.title}</span>
+                  <span className="block truncate text-[10px] text-muted-foreground">{row.sectionName ?? row.hostName ?? "без секции"} · {row.messages} сообщ.</span>
+                </div>
+              </div>
+            ))}
+          </div>
+        </Section>
+      ) : null}
 
       <Section title="Сейчас запущены">
         <div className="overflow-hidden rounded-xl border border-border bg-card">

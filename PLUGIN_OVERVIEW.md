@@ -21,7 +21,12 @@ decisions for a day before anything is blocked.
 - **Safe admission**: global and per-host capacity, ranked waiters, FIFO inside
   one tier, and short-lived reservations so a burst of rechecks cannot overrun
   a limit.
-- **Aging**: a waiter moves up one tier every 20 minutes by default.
+- **Aging with a floor**: a waiter moves up one tier every 20 minutes by
+  default, but never above the configurable `minTier` (P2 is recommended so
+  old section work cannot collapse into P0).
+- **Honest queue diagnostics**: distinct waiting threads vs message rows, error
+  threads shown separately, an over-subscription banner when `running > limit`,
+  and visible per-thread overrides that can beat every rule.
 - **Shadow mode**: log what would happen, block nothing.
 - **Explainability**: `bb priority explain <thread>` shows the base tier, aging
   boost, matched rule, limiting resource, free slots, and how many threads are
@@ -43,6 +48,8 @@ gate makes the actual start order priority-aware without patching `bb-app`.
 ## Safety
 
 - Start in `shadow` and review `bb priority shadow-report`.
+- `bb priority prune-archived --dry-run` reports dead archived rows; deletion
+  requires an explicit `--yes` from the owner.
 - Switch to `enforce` from Settings or with `bb priority mode enforce`.
 - Disable the builtin `concurrency-limit` only after enforce is on and the
   limits match; otherwise both plugins enforce and the stricter one wins.

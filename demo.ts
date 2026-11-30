@@ -66,4 +66,23 @@ export const DEMO_STATE: State = {
   },
   conflicts: { builtinConcurrencyLimit: true },
   shadowComplete: true,
+  saturation: {
+    running: 12, limit: 11, free: 0, overSubscribed: true,
+    queuedThreads: 4, queuedMessages: 6, errorThreads: 1,
+    resource: "build-01",
+    banner: "Перегруз: 12/11. Новые треды не стартуют, пока не освободятся 2 слота.",
+  },
+  queuedThreads: 4,
+  queuedMessages: 6,
+  errorThreads: 1,
+  errorQueued: [
+    { threadId: "thr_demo_error", title: "Failed batch import", messages: 1, hostName: "build-01", sectionName: "Urgent ops" },
+  ],
+  queuedByThread: [
+    { threadId: "thr_demo_incident", title: "Incident postmortem", messages: 2, waitMinutes: 12, hostName: "build-01", sectionName: "Urgent ops", isError: false },
+    { threadId: "thr_demo_checklist", title: "Launch checklist", messages: 1, waitMinutes: 8, hostName: "build-01", sectionName: "Product launch", isError: false },
+    { threadId: "thr_demo_docs", title: "Docs refresh", messages: 2, waitMinutes: 32, hostName: "build-01", sectionName: "Product launch", isError: false },
+    { threadId: "thr_demo_research", title: "Background research", messages: 1, waitMinutes: 64, hostName: "build-01", sectionName: "Background", isError: false },
+  ],
+  overrideStats: { total: 27, byTier: { P0: 14, P1: 5, P2: 8 } },
 };

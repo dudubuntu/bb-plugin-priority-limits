@@ -14,12 +14,15 @@ long-waiting thread so low-priority work cannot starve.
 - Never change `globalLimit` or host limits without the owner's explicit approval. Only change priorities and rules.
 - Do not disable the builtin `concurrency-limit` plugin without the owner's explicit approval.
 - Run `bb priority mode shadow` first on a live server; enforce only after reviewing `bb priority shadow-report`.
+- Never pass `--yes` to `bb priority prune-archived` without explicit owner approval; `--dry-run` is always safe.
+- Do not retry error threads or delete live queued messages.
 
 ## Commands
 
 | Command | Effect |
 | --- | --- |
-| `bb priority status [--json]` | Limits, mode, rule count, queue size. |
+| `bb priority status [--json]` | Limits, mode, rules, waiting threads vs messages, saturation. |
+| `bb priority overrides [--json]` | All per-thread overrides and their tier histogram. |
 | `bb priority on \| off` | Enable/disable priority scheduling (when off, only legacy limits apply). |
 | `bb priority mode enforce \| shadow` | Switch mode. Shadow logs decisions but blocks nothing. |
 | `bb priority default <0..9> \| P0..P9` | Set the tier for threads that match no rule. |
@@ -32,9 +35,10 @@ long-waiting thread so low-priority work cannot starve.
 | `bb priority rules move <ruleId> up\|down\|top\|bottom` | Reorder rules. |
 | `bb priority rules enable\|disable\|remove <ruleId>` | Toggle/delete a rule. |
 | `bb priority explain <threadId> [--json]` | Base, aging boost, matched rule, limiting resource, count ahead. |
-| `bb priority next [--limit 10]` | Threads that will start next. |
-| `bb priority queue` | All waiting rows with tier and reason. |
-| `bb priority aging 20m \| off` | Anti-starvation setting. |
+| `bb priority next [--limit 10] [--include-errors]` | Threads that will start next; error threads hidden unless asked. |
+| `bb priority queue` | One row per waiting thread with a message count; errors listed separately. |
+| `bb priority aging 20m\|off [--min-tier 0-9]` | Anti-starvation setting and its floor. Set `--min-tier 2` when old threads wrongly reach P0. |
+| `bb priority prune-archived [--holder ID] [--dry-run] [--yes]` | Report/delete queued rows whose thread is archived or deleted. `--yes` needs explicit owner approval. |
 | `bb priority import-limits` | Copy limits from builtin `concurrency-limit` (read-only there). |
 | `bb priority shadow-report` | Recent decisions from shadow mode. |
 | `bb priority reset` | Back to safe defaults: off, shadow, no rules. |
@@ -49,7 +53,9 @@ Add `--json` when output drives code.
 - "Why is thread X not starting?" → `bb priority explain <id>`; read base,
   boost, matched rule, limiting resource, and how many higher-priority threads
   are ahead.
-- "Show the queue" → `bb priority next --limit 15`.
+- "Show the queue" → `bb priority next --limit 15` (error threads excluded). For raw counts use `bb priority status`.
+- "Old section work is jumping ordinary chats" → `bb priority aging 20m --min-tier 2`.
+- "Dead archived rows pollute the queue" → `bb priority prune-archived --dry-run`, then ask the owner before `--yes`.
 - "Make the test batch low priority" →
   `bb priority rules add --scope title --pattern 'test|batch' --priority 9 --label "Tests"`.
 

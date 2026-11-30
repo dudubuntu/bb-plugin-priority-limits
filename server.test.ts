@@ -54,6 +54,7 @@ async function boot(overrides: {
   const running = overrides.running ?? [];
   const queue = overrides.queue ?? [];
   const threads = overrides.threads ?? new Map();
+  const deleted: string[] = [];
   const fake: FakePluginHost = createFakePluginHost({
     pluginId: "priority-limits",
     sdk: {
@@ -63,6 +64,12 @@ async function boot(overrides: {
       threads: {
         listRunning: async () => running,
         queue: { list: async () => queue },
+        queuedMessages: {
+          delete: async ({ queuedMessageId }: { queuedMessageId: string }) => {
+            deleted.push(queuedMessageId);
+            return { ok: true };
+          },
+        },
         get: async ({ threadId }: { threadId: string }) => {
           const found = threads.get(threadId);
           if (found === undefined) throw new Error(`Unknown thread ${threadId}`);
@@ -79,7 +86,7 @@ async function boot(overrides: {
   await fake.harness.behavior.callRpc("setConfiguration", config);
   const hook = fake.harness.inspection.registrations.hooks["message.dispatch"]!;
   const cli = (args: string[]) => fake.harness.behavior.runCli(args);
-  return { fake, hook, cli };
+  return { fake, hook, cli, deleted };
 }
 
 function ctxFor(threadOverrides: Parameters<typeof makeThreadResponse>[0] = {}, attempt: "start-turn" | "join-turn" = "start-turn") {
@@ -180,6 +187,66 @@ describe("harness: message.dispatch", () => {
     disposers.push(fake);
     const decision = await hook(ctxFor() as never);
     expect(decision.action).toBe("wait");
+  });
+
+  it("CLI aging --min-tier persists and validates", async () => {
+    const { fake, cli } = await boot();
+    disposers.push(fake);
+    const bad = await cli(["aging", "20m", "--min-tier", "10"]);
+    expect(bad.exitCode).toBe(1);
+    await cli(["aging", "20m", "--min-tier", "2"]);
+    const state = await cli(["status", "--json"]);
+    expect(JSON.parse(state.stdout)).toMatchObject({ config: { aging: { afterMinutes: 20, minTier: 2, enabled: true } } });
+    const onlyFloor = await cli(["aging", "--min-tier", "4"]);
+    expect(onlyFloor.exitCode).toBe(0);
+    const after = await cli(["status", "--json"]);
+    expect(JSON.parse(after.stdout)).toMatchObject({ config: { aging: { minTier: 4, afterMinutes: 20 } } });
+  });
+
+  it("CLI status exposes diagnostics and next excludes error threads by default", async () => {
+    const dead = makeQueuedRow({ id: "q_dead", threadId: "thr_dead", waitingOn: { kind: "plugin", pluginId: "concurrency-limit", reason: "x" } });
+    const errored = makeQueuedRow({ id: "q_err", threadId: "thr_err" });
+    const { fake, cli } = await boot({
+      queue: [dead, errored],
+      threads: new Map([
+        ["thr_dead", makeThreadResponse({ id: "thr_dead", status: "idle", archivedAt: 123 })],
+        ["thr_err", makeThreadResponse({ id: "thr_err", status: "error" })],
+      ]),
+    });
+    disposers.push(fake);
+    const state = await cli(["status", "--json"]);
+    const parsed = JSON.parse(state.stdout);
+    expect(parsed).toMatchObject({
+      queuedMessages: 2,
+      errorThreads: 1,
+      saturation: { overSubscribed: false, banner: expect.any(String) },
+    });
+    const next = JSON.parse((await cli(["next", "--json"])).stdout);
+    expect(next.every((row: { threadId: string }) => row.threadId !== "thr_err")).toBe(true);
+    const withErrors = await cli(["next", "--include-errors", "--json"]);
+    expect(withErrors.exitCode).toBe(0);
+  });
+
+  it("CLI prune-archived dry-run does not delete; yes deletes only archived rows", async () => {
+    const dead = makeQueuedRow({ id: "q_dead", threadId: "thr_dead", waitingOn: { kind: "plugin", pluginId: "concurrency-limit", reason: "x" } });
+    const live = makeQueuedRow({ id: "q_live", threadId: "thr_live" });
+    const { fake, cli, deleted } = await boot({
+      queue: [dead, live],
+      threads: new Map([
+        ["thr_dead", makeThreadResponse({ id: "thr_dead", status: "idle", archivedAt: 123 })],
+        ["thr_live", makeThreadResponse({ id: "thr_live", status: "idle" })],
+      ]),
+    });
+    disposers.push(fake);
+    const dry = JSON.parse((await cli(["prune-archived", "--dry-run", "--json"])).stdout);
+    expect(dry.archived).toBe(1);
+    expect(dry.deleted).toBe(0);
+    expect(deleted).toHaveLength(0);
+    const applied = JSON.parse((await cli(["prune-archived", "--yes", "--json"])).stdout);
+    expect(applied.deleted).toBe(1);
+    expect(deleted).toEqual(["q_dead"]);
+    const filtered = JSON.parse((await cli(["prune-archived", "--holder", "plugin:priority-limits", "--dry-run", "--json"])).stdout);
+    expect(filtered.archived).toBe(0);
   });
 
   it("CLI status/mode/set/explain/next respond", async () => {

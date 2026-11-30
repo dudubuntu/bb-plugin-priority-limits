@@ -29,6 +29,7 @@ import {
   createReservationStore,
 } from "./engine.js";
 import { effectivePriority, resolvePriority, rank, waitSince } from "./priority.js";
+import { computeSaturation, groupByThread, isArchived, planPrune, type QueueRowLike } from "./diagnostics.js";
 import {
   humanReason,
   priorityLabel,
@@ -115,6 +116,24 @@ export const rpcContract = defineRpcContract({
       }).strict(),
       conflicts: z.object({ builtinConcurrencyLimit: z.boolean() }).strict(),
       shadowComplete: z.boolean(),
+      saturation: z.object({
+        running: z.number(), limit: z.number().nullable(), free: z.number(),
+        overSubscribed: z.boolean(), queuedThreads: z.number(), queuedMessages: z.number(),
+        errorThreads: z.number(), resource: z.string(), banner: z.string().nullable(),
+      }).strict(),
+      queuedThreads: z.number(),
+      queuedMessages: z.number(),
+      errorThreads: z.number(),
+      errorQueued: z.array(z.object({
+        threadId: z.string(), title: z.string(), messages: z.number(),
+        hostName: z.string().nullable(), sectionName: z.string().nullable(),
+      }).strict()),
+      queuedByThread: z.array(z.object({
+        threadId: z.string(), title: z.string(), messages: z.number(),
+        waitMinutes: z.number(), hostName: z.string().nullable(),
+        sectionName: z.string().nullable(), isError: z.boolean(),
+      }).strict()),
+      overrideStats: z.object({ total: z.number(), byTier: z.record(z.string(), z.number()) }).strict(),
     }),
   },
   getConfiguration: { input: z.null(), output: configurationSchema },
@@ -147,6 +166,21 @@ export const rpcContract = defineRpcContract({
     output: z.object({
       lines: z.array(z.string()),
       decisions: z.array(shadowDecisionSchema),
+    }),
+  },
+  pruneArchived: {
+    input: z.object({
+      holder: z.string().nullable().optional(),
+      dryRun: z.boolean().optional(),
+      yes: z.boolean().optional(),
+    }).strict(),
+    output: z.object({
+      scanned: z.number(), archived: z.number(), kept: z.number(),
+      deleted: z.number(), failed: z.number(),
+      sample: z.array(z.object({
+        threadId: z.string(), queuedMessageId: z.string(), pluginId: z.string().nullable(),
+      }).strict()),
+      dryRun: z.boolean(),
     }),
   },
 });
@@ -268,6 +302,49 @@ export default async function plugin(bb: BbPluginApi) {
     const rows = await bb.sdk.threads.queue.list({ waitHolder: WAIT_HOLDER as `plugin:${string}` });
     const value = rows.map(toQueuedEntry);
     cache.queue = { at: now, value };
+    return value;
+  }
+
+  let allQueueCache: { at: number; value: QueueRowLike[] } | null = null;
+
+  /**
+   * An unfiltered queue.list() transfers every queued message body (hundreds of
+   * MB on a busy server). Walk known plugin holders with the server-side filter
+   * instead — that is both cheap and sufficient: wait rows are always held by a
+   * plugin, and prune-archived targets exactly those.
+   */
+  async function readAllQueue(now: number): Promise<QueueRowLike[]> {
+    if (allQueueCache !== null && now - allQueueCache.at < CACHE_MS) return allQueueCache.value;
+    const holders = new Set<string>(["plugin:priority-limits", "plugin:concurrency-limit"]);
+    try {
+      const plugins = await bb.sdk.plugins.list();
+      for (const entry of plugins.plugins) holders.add(`plugin:${entry.id}`);
+    } catch {
+      // The two known holders still cover the dead builtin rows.
+    }
+    const batches = await Promise.all(
+      [...holders].map(async (holder) => {
+        try {
+          return await bb.sdk.threads.queue.list({ waitHolder: holder as `plugin:${string}` });
+        } catch {
+          return [];
+        }
+      }),
+    );
+    const seen = new Set<string>();
+    const value: QueueRowLike[] = [];
+    for (const row of batches.flat()) {
+      if (seen.has(row.id)) continue;
+      seen.add(row.id);
+      value.push({
+        id: row.id,
+        threadId: row.threadId,
+        createdAt: row.createdAt,
+        pluginId: row.waitingOn?.kind === "plugin" ? (row.waitingOn.pluginId ?? null) : null,
+        reason: row.waitingOn?.kind === "plugin" ? (row.waitingOn.reason ?? null) : null,
+      });
+    }
+    allQueueCache = { at: now, value };
     return value;
   }
 
@@ -419,6 +496,16 @@ export default async function plugin(bb: BbPluginApi) {
     } catch {
       // State is best-effort for the UI.
     }
+    // Unfiltered queue.list() is prohibitively expensive on large servers, so
+    // the live UI counts only this plugin's own held rows. prune-archived is the
+    // explicit, on-demand path that scans every holder.
+    const allQueue: QueueRowLike[] = queue.map((row) => ({
+      id: row.id,
+      threadId: row.threadId,
+      createdAt: row.createdAt,
+      pluginId: row.waitingOn?.kind === "plugin" ? (row.waitingOn.pluginId ?? null) : null,
+      reason: row.reason ?? null,
+    }));
 
     const waitByThread = new Map(queue.map((row) => [row.threadId, row.createdAt]));
     const allIds = [...new Set([...queue.map((row) => row.threadId), ...running.map((entry) => entry.id)])];
@@ -453,6 +540,55 @@ export default async function plugin(bb: BbPluginApi) {
       };
     });
     const rankById = new Map(ranked.map((row) => [row.threadId, row]));
+
+    const grouped = groupByThread(allQueue);
+    const errorQueued = grouped
+      .filter((group) => threadMap.get(group.threadId)?.status === "error")
+      .map((group) => {
+        const thread = threadMap.get(group.threadId);
+        return {
+          threadId: group.threadId,
+          title: thread?.title ?? thread?.titleFallback ?? group.threadId,
+          messages: group.messages,
+          hostName: thread?.hostId == null ? null : hostNames.get(thread.hostId) ?? null,
+          sectionName: thread === undefined ? null : nameOf(directory.sections, thread.sectionId),
+        };
+      });
+    const errorIds = new Set(errorQueued.map((entry) => entry.threadId));
+    const queuedByThread = grouped
+      .filter((group) => !errorIds.has(group.threadId) && !isArchived(threadMap.get(group.threadId)))
+      .map((group) => {
+        const thread = threadMap.get(group.threadId);
+        const rankedRow = rankById.get(group.threadId);
+        return {
+          threadId: group.threadId,
+          title: thread?.title ?? thread?.titleFallback ?? group.threadId,
+          messages: group.messages,
+          waitMinutes: rankedRow?.waitMinutes ?? Math.max(0, (now - group.firstCreatedAt) / 60_000),
+          hostName: thread?.hostId == null ? null : hostNames.get(thread.hostId) ?? null,
+          sectionName: thread === undefined ? null : nameOf(directory.sections, thread.sectionId),
+          isError: false,
+        };
+      });
+    const hostStates = hosts.map((host) => ({
+      id: host.id, name: host.name, status: host.status,
+      limit: resolveHostLimit(config, host.id, capacities.get(host.id) ?? null),
+      running: running.filter((entry) => entry.hostId === host.id).length,
+    }));
+    const limitingHost = [...hostStates]
+      .filter((host) => host.status === "connected" && host.running > 0)
+      .sort((a, b) => (b.running - b.limit) - (a.running - a.limit))[0];
+    const saturation = computeSaturation({
+      running: running.length,
+      limit: config.globalLimit,
+      queuedThreads: queuedByThread.length,
+      queuedMessages: allQueue.length,
+      errorThreads: errorQueued.length,
+      hostName: limitingHost?.name ?? null,
+    });
+    const overrideStatsValues = Object.values(config.overrides);
+    const byTier: Record<string, number> = {};
+    for (const tier of overrideStatsValues) byTier[`P${tier}`] = (byTier[`P${tier}`] ?? 0) + 1;
 
     return {
       config,
@@ -500,6 +636,13 @@ export default async function plugin(bb: BbPluginApi) {
       directory: { ...directory, originPlugins },
       conflicts,
       shadowComplete: true,
+      saturation,
+      queuedThreads: queuedByThread.length,
+      queuedMessages: allQueue.length,
+      errorThreads: errorQueued.length,
+      errorQueued,
+      queuedByThread,
+      overrideStats: { total: overrideStatsValues.length, byTier },
     };
   }
 
@@ -551,6 +694,46 @@ export default async function plugin(bb: BbPluginApi) {
       hostName: thread.hostId === null ? null : hostNames.get(thread.hostId) ?? null,
       running: running.some((entry) => entry.id === threadId),
     };
+  }
+
+  async function pruneArchived(holder: string | null, dryRun: boolean, yes: boolean) {
+    const now = Date.now();
+    const rows = await readAllQueue(now);
+    const ids = [...new Set(rows.map((row) => row.threadId))];
+    const threads = new Map<string, SubjectWithHost | null>();
+    await Promise.all(
+      ids.map(async (id) => {
+        try {
+          const thread = await bb.sdk.threads.get({ threadId: id });
+          threads.set(id, threadToSubject(thread, null));
+        } catch {
+          threads.set(id, null);
+        }
+      }),
+    );
+    const { archived, kept } = planPrune(rows, threads, holder);
+    const sample = archived.slice(0, 5).map((row) => ({
+      threadId: row.threadId, queuedMessageId: row.id, pluginId: row.pluginId,
+    }));
+    let deleted = 0;
+    let failed = 0;
+    if (yes && !dryRun) {
+      for (const row of archived) {
+        try {
+          await bb.sdk.threads.queuedMessages.delete({ threadId: row.threadId, queuedMessageId: row.id });
+          deleted += 1;
+        } catch (error) {
+          failed += 1;
+          bb.log.warn(`prune-archived could not delete ${row.id}: ${String(error)}`);
+        }
+      }
+      if (deleted > 0) {
+        allQueueCache = null;
+        invalidateCache();
+        await bb.experimental_hooks.recheck("message.dispatch");
+      }
+    }
+    return { scanned: rows.length, archived: archived.length, kept: kept.length, deleted, failed, sample, dryRun: dryRun || !yes };
   }
 
   bb.rpc.register(rpcContract, {
@@ -617,6 +800,7 @@ export default async function plugin(bb: BbPluginApi) {
       lines: shadowLog.slice(-100).map((entry) => shadowHuman(entry)),
       decisions: (config.mode === "shadow" ? shadowLog.slice(-100) : []).map((entry) => ({ ...entry, human: shadowHuman(entry) })),
     }),
+    pruneArchived: async ({ holder, dryRun, yes }) => pruneArchived(holder ?? null, dryRun ?? false, yes ?? false),
   });
 
   const CLI_USAGE = [
@@ -633,7 +817,9 @@ export default async function plugin(bb: BbPluginApi) {
     "bb priority explain <threadId> [--json]",
     "bb priority next [--limit N] [--json]",
     "bb priority queue [--json]",
-    "bb priority aging 20m|off",
+    "bb priority aging 20m|off [--min-tier 0-9]",
+    "bb priority overrides [--json]",
+    "bb priority prune-archived [--holder plugin:concurrency-limit] [--dry-run] [--yes]",
     "bb priority import-limits",
     "bb priority shadow-report",
     "bb priority reset",
@@ -684,8 +870,9 @@ export default async function plugin(bb: BbPluginApi) {
             `Priority scheduling: ${config.enabled ? (config.mode === "shadow" ? "on (shadow)" : "on (enforce)") : "off (limits only)"}`,
             `Overall: ${config.globalLimit === null ? "unlimited" : config.globalLimit}`,
             `Default priority: P${config.defaultPriority}`,
-            `Rules: ${config.rules.length}; overrides: ${Object.keys(config.overrides).length}`,
-            `Queued: ${state.queue.length}`,
+            `Rules: ${config.rules.length}; overrides: ${state.overrideStats.total}`,
+            `Queued: ${state.queuedThreads} threads / ${state.queuedMessages} messages (${state.errorThreads} in error)`,
+            `Saturation: ${state.saturation.running}/${state.saturation.limit ?? "unlimited"} · free ${state.saturation.free} · overSubscribed ${state.saturation.overSubscribed}`,
             ...state.hosts.map((host) => `  ${host.name}: ${host.effectiveLimit} (${host.override === null ? "auto" : "override"})`),
           ].join("\n");
           return emit(state, text, options);
@@ -798,33 +985,66 @@ export default async function plugin(bb: BbPluginApi) {
           const limitRaw = Number(options.limit ?? 10);
           const limit = Number.isInteger(limitRaw) ? Math.max(1, Math.min(100, limitRaw)) : 10;
           const state = await publicState();
-          const rows = state.ranked.slice(0, limit);
+          const eligible = options["include-errors"] === true
+            ? state.ranked
+            : state.ranked.filter((row) => !state.errorQueued.some((error) => error.threadId === row.threadId));
+          const rows = eligible.slice(0, limit);
           const text = rows.length === 0 ? "No pending threads." : rows.map((row, index) => `${index + 1}. P${row.effective} (base P${row.base}) ${row.title}`).join("\n");
           return emit(rows, text, options);
         }
         case "queue": {
           const state = await publicState();
           const tier = new Map(state.ranked.map((row) => [row.threadId, row.effective]));
-          const rows = state.queue.map((row) => ({
-            threadId: row.threadId, tier: tier.get(row.threadId) ?? null,
-            hostId: state.ranked.find((entry) => entry.threadId === row.threadId)?.hostId ?? null,
-            reason: row.reason, pluginId: row.pluginId,
+          const rows = state.queuedByThread.map((group) => ({
+            threadId: group.threadId, title: group.title, tier: tier.get(group.threadId) ?? null,
+            hostName: group.hostName, messages: group.messages, waitMinutes: group.waitMinutes,
           }));
-          const text = rows.length === 0 ? "Queue empty." : rows.map((row) => `P${row.tier ?? "?"} ${row.threadId}: ${row.reason ?? "no reason"}`).join("\n");
-          return emit(rows, text, options);
+          const errorRows = state.errorQueued.map((group) => ({
+            threadId: group.threadId, title: group.title, messages: group.messages, isError: true,
+          }));
+          const text = [
+            ...rows.map((row) => `P${row.tier ?? "?"} ${row.title} (${row.messages} сообщ.)`),
+            ...errorRows.map((row) => `ERROR ${row.title} (${row.messages} сообщ.)`),
+          ].join("\n") || "Queue empty.";
+          return emit({ threads: rows, errors: errorRows, totalThreads: state.queuedThreads, totalMessages: state.queuedMessages }, text, options);
+        }
+        case "overrides": {
+          const entries = Object.entries(config.overrides).map(([threadId, priority]) => ({ threadId, priority }));
+          const text = entries.length === 0 ? "No thread overrides." : entries.map((entry) => `P${entry.priority} ${entry.threadId}`).join("\n");
+          const byTier: Record<string, number> = {};
+          for (const entry of entries) byTier[`P${entry.priority}`] = (byTier[`P${entry.priority}`] ?? 0) + 1;
+          return emit({ total: entries.length, byTier, entries }, text, options);
+        }
+        case "prune-archived": {
+          const holder = typeof options.holder === "string" ? options.holder : null;
+          const dryRun = options["dry-run"] === true;
+          const yes = options.yes === true;
+          const result = await pruneArchived(holder, dryRun, yes);
+          const text = [
+            `Scanned ${result.scanned} rows: ${result.archived} archived/deleted, ${result.kept} kept.`,
+            `Deleted ${result.deleted}; failed ${result.failed}; mode ${result.dryRun ? "dry-run" : "apply"}.`,
+            ...result.sample.map((row) => `  ${row.threadId} ${row.queuedMessageId} ${row.pluginId ?? "-"}`),
+          ].join("\n");
+          return emit(result, text, options);
         }
         case "aging": {
           const value = String(subcommand ?? "").toLowerCase();
-          const aging = value === "off" ? { ...config.aging, enabled: false } : (() => {
+          let minTier = config.aging.minTier;
+          if (options["min-tier"] !== undefined) {
+            const parsed = Number(options["min-tier"]);
+            if (!Number.isInteger(parsed) || parsed < 0 || parsed > 9) return fail("--min-tier must be 0-9");
+            minTier = parsed;
+          }
+          const aging = value === "off" ? { ...config.aging, enabled: false, minTier } : value === "" ? { ...config.aging, minTier } : (() => {
             const match = /^(\d+)m?$/u.exec(value);
             if (match === null) return null;
             const minutes = Number(match[1]);
             if (minutes < 1 || minutes > 10080) return null;
-            return { ...config.aging, enabled: true, afterMinutes: minutes };
+            return { ...config.aging, enabled: true, afterMinutes: minutes, minTier };
           })();
-          if (aging === null) return fail("Usage: bb priority aging 20m|off");
+          if (aging === null) return fail("Usage: bb priority aging 20m|off [--min-tier 0-9]");
           await saveConfiguration({ ...config, aging }, "cli");
-          return emit(aging, `Aging: ${value === "off" ? "off" : `${aging.afterMinutes}m`}`, options);
+          return emit(aging, `Aging: ${value === "off" ? "off" : aging.afterMinutes + "m"} · floor P${minTier}`, options);
         }
         case "import-limits": {
           try {

@@ -62,7 +62,21 @@ priority is FIFO by queue time.
 `effective = max(minTier, base - floor(waitMinutes / afterMinutes) * step)`
 
 Defaults: on, 20 minutes, step 1, `minTier` 0. Wait time is measured from the
-queued row, not from thread creation. `bb priority aging 20m|off`.
+queued row, not from thread creation.
+
+`minTier` is the aging floor. With the default floor of 0, any waiter older
+than two hours reaches P0 and competes purely by FIFO, so old section threads
+can overtake newer ordinary chats. Set a floor of 2 to keep old work from
+collapsing into P0:
+
+```bash
+bb priority aging 20m --min-tier 2   # set interval and floor
+bb priority aging --min-tier 2       # change floor only
+bb priority aging off                # keep the floor, disable aging
+```
+
+The Settings UI exposes the same floor under Rules → "Порядок запуска" and
+shows a warning when the floor is 0 and the default tier is P2 or better.
 
 ## Admission
 
@@ -88,7 +102,8 @@ On every `message.dispatch`:
 ## CLI
 
 ```bash
-bb priority status                       # limits, mode, rules, queue
+bb priority status                       # limits, mode, rules, threads/messages, saturation
+bb priority overrides                    # every per-thread override and tier histogram
 bb priority on | off
 bb priority mode enforce | shadow
 bb priority default P2                   # tier for threads that match no rule
@@ -104,9 +119,12 @@ bb priority rules move rl_a1b2c3d4 up
 bb priority rules enable|disable|remove rl_a1b2c3d4
 
 bb priority explain thr_abc              # base, boost, rule, limiting resource, queue ahead
-bb priority next --limit 15
-bb priority queue
-bb priority aging 20m | off
+bb priority next --limit 15              # error threads excluded by default
+bb priority next --include-errors        # include threads in error status
+bb priority queue                        # one row per thread, message counts secondary
+bb priority aging 20m | off [--min-tier 0-9]
+bb priority prune-archived --dry-run     # report dead rows, delete nothing
+bb priority prune-archived --holder plugin:concurrency-limit --yes  # explicit owner approval only
 bb priority import-limits                # read the builtin config; never writes to it
 bb priority shadow-report
 bb priority reset
@@ -114,6 +132,25 @@ bb priority reset
 
 All commands accept `--json`. Changes take effect on the next dispatch pass —
 no restart and no reinstall.
+
+## Queue diagnostics
+
+`bb priority status` and `getState` expose `queuedThreads` (distinct threads),
+`queuedMessages` (rows), `errorThreads`, and a `saturation` object with `running`,
+`limit`, `free`, `overSubscribed`, and a human `banner`. The Queue tab shows
+one row per thread with a message count, separates threads in `error` status
+under "Не запустятся без retry", and displays the saturation banner first.
+
+When the limit was lowered below the number of already running threads,
+`overSubscribed` is true and the banner says how many slots must free before a
+new thread can start. This is reported, never silently corrected: existing
+threads keep their slot and no limit is changed by this plugin.
+
+`bb priority prune-archived` reports queued rows whose thread is archived or
+deleted. It never touches live rows and never deletes unless `--yes` is passed.
+The default scope is all holders; `--holder plugin:concurrency-limit` narrows it
+to the disabled builtin limiter's stale rows. Run `--dry-run` first. The
+background janitor still cleans only this plugin's own wait rows.
 
 ## Settings UI
 
