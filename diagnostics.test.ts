@@ -6,34 +6,52 @@ const row = (id: string, threadId: string, pluginId: string | null = "priority-l
 });
 
 describe("computeSaturation", () => {
-  it("reports over-subscription and how many slots must free", () => {
-    const result = computeSaturation({
-      running: 12, limit: 11, queuedThreads: 44, queuedMessages: 91, errorThreads: 5, hostName: "contabo-vps",
-    });
-    expect(result.overSubscribed).toBe(true);
-    expect(result.free).toBe(0);
-    expect(result.banner).toContain("12/11");
-    expect(result.banner).toContain("2 слота");
-  });
+  const base = { queuedThreads: 44, queuedMessages: 91, errorThreads: 0 };
 
-  it("reports a full but not over-subscribed host", () => {
+  it("uses the host limit when the host is the limiting resource", () => {
     const result = computeSaturation({
-      running: 11, limit: 11, queuedThreads: 2, queuedMessages: 2, errorThreads: 0, hostName: "contabo-vps",
+      ...base, runningGlobal: 11, globalLimit: 26, runningHost: 11, hostLimit: 11, hostName: "contabo-vps",
     });
+    expect(result.limit).toBe(11);
+    expect(result.running).toBe(11);
+    expect(result.free).toBe(0);
+    expect(result.resource).toBe("contabo-vps");
     expect(result.overSubscribed).toBe(false);
     expect(result.banner).toContain("Все 11 слотов заняты");
   });
 
+  it("reports over-subscription and how many slots must free", () => {
+    const result = computeSaturation({
+      ...base, runningGlobal: 12, globalLimit: 26, runningHost: 12, hostLimit: 11, hostName: "contabo-vps",
+    });
+    expect(result.limit).toBe(11);
+    expect(result.running).toBe(12);
+    expect(result.overSubscribed).toBe(true);
+    expect(result.banner).toContain("12/11");
+    expect(result.banner).toContain("2 слота");
+  });
+
+  it("uses the global limit when global free is smaller", () => {
+    const result = computeSaturation({
+      ...base, runningGlobal: 25, globalLimit: 26, runningHost: 3, hostLimit: 11, hostName: "contabo-vps", errorThreads: 5,
+    });
+    expect(result.limit).toBe(26);
+    expect(result.running).toBe(25);
+    expect(result.free).toBe(1);
+    expect(result.resource).toBe("all hosts");
+    expect(result.banner).toContain("5 тредов в ошибке");
+  });
+
   it("falls back to the error banner when slots are free", () => {
     const result = computeSaturation({
-      running: 3, limit: 11, queuedThreads: 1, queuedMessages: 1, errorThreads: 5, hostName: null,
+      ...base, runningGlobal: 3, globalLimit: 26, runningHost: 3, hostLimit: 11, hostName: null, errorThreads: 5,
     });
     expect(result.banner).toContain("5 тредов в ошибке");
   });
 
   it("keeps unlimited limits honest", () => {
     const result = computeSaturation({
-      running: 3, limit: null, queuedThreads: 0, queuedMessages: 0, errorThreads: 0, hostName: null,
+      ...base, runningGlobal: 3, globalLimit: null, runningHost: 0, hostLimit: null, hostName: null, errorThreads: 0,
     });
     expect(result.free).toBe(9999);
     expect(result.banner).toBeNull();

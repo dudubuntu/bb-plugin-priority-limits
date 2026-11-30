@@ -127,6 +127,25 @@ describe("decide", () => {
     expect(result.base).toBe(5);
   });
 
+  it("never produces a negative boost or worsens P0/P1 with a high floor", () => {
+    const config = cfg({
+      enabled: true,
+      mode: "enforce",
+      globalLimit: 1,
+      aging: { enabled: true, afterMinutes: 20, step: 1, minTier: 2 },
+    });
+    const old = Date.now() - 120 * 60_000;
+    for (const [id, tier] of [["p0", 0], ["p1", 1], ["p4", 4]] as const) {
+      const result = decide(baseInput({
+        config: { ...config, overrides: { [id]: tier } },
+        me: subject({ id, createdAt: old }),
+        now: Date.now(),
+      }));
+      expect(result.boost).toBeGreaterThanOrEqual(0);
+      expect(result.effective).toBe(Math.min(tier, 2));
+    }
+  });
+
   it("waits with a reason naming the higher tier", () => {
     const threads = new Map([
       ["thr_p0", subject({ id: "thr_p0", createdAt: -10, hostId: "host_a" })],

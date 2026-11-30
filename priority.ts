@@ -69,17 +69,21 @@ export function resolvePriority(subject: PrioritySubject, config: Configuration)
   return { base: config.defaultPriority, rule: null, override: false };
 }
 
+/** How far a tier can age down: the floor may never make the base worse. */
+export function agingCeiling(base: number, config: Configuration): number {
+  return Math.max(0, base - Math.min(base, config.aging.minTier));
+}
+
 export function agingBoost(base: number, waitedMs: number, config: Configuration): number {
   const { aging } = config;
   if (!aging.enabled || waitedMs <= 0) return 0;
   const steps = Math.floor(waitedMs / (aging.afterMinutes * 60_000));
-  return Math.min(base - aging.minTier, steps * aging.step);
+  return Math.max(0, Math.min(agingCeiling(base, config), steps * aging.step));
 }
 
 export function effectivePriority(base: number, waitedMs: number, config: Configuration): number {
-  const { aging } = config;
   const boost = agingBoost(base, waitedMs, config);
-  return Math.max(aging.minTier, base - boost);
+  return Math.max(base - boost, Math.min(base, config.aging.minTier));
 }
 
 export function rank<T extends PrioritySubject>(
@@ -96,7 +100,7 @@ export function rank<T extends PrioritySubject>(
         subject,
         base,
         boost,
-        effective: Math.max(config.aging.minTier, base - boost),
+        effective: Math.max(base - boost, Math.min(base, config.aging.minTier)),
         waitMinutes: waitedMs / 60_000,
         rule,
         override,

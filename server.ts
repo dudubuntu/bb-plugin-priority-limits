@@ -576,15 +576,17 @@ export default async function plugin(bb: BbPluginApi) {
       running: running.filter((entry) => entry.hostId === host.id).length,
     }));
     const limitingHost = [...hostStates]
-      .filter((host) => host.status === "connected" && host.running > 0)
-      .sort((a, b) => (b.running - b.limit) - (a.running - a.limit))[0];
+      .filter((host) => host.status === "connected")
+      .sort((a, b) => (a.limit - a.running) - (b.limit - b.running))[0];
     const saturation = computeSaturation({
-      running: running.length,
-      limit: config.globalLimit,
+      runningGlobal: running.length,
+      globalLimit: config.globalLimit,
+      runningHost: limitingHost?.running ?? 0,
+      hostLimit: limitingHost?.limit ?? null,
+      hostName: limitingHost?.name ?? null,
       queuedThreads: queuedByThread.length,
       queuedMessages: allQueue.length,
       errorThreads: errorQueued.length,
-      hostName: limitingHost?.name ?? null,
     });
     const overrideStatsValues = Object.values(config.overrides);
     const byTier: Record<string, number> = {};

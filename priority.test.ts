@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { DEFAULT_CONFIGURATION, type Configuration, type Rule } from "./config.js";
-import { admit, effectivePriority, rank, resolvePriority, type PrioritySubject } from "./priority.js";
+import { admit, agingBoost, effectivePriority, rank, resolvePriority, type PrioritySubject } from "./priority.js";
 
 const cfg = (overrides: Partial<Configuration> = {}): Configuration => ({
   ...DEFAULT_CONFIGURATION,
@@ -77,6 +77,42 @@ describe("aging", () => {
     expect(effectivePriority(3, 60 * 60_000, config)).toBe(0);
     expect(effectivePriority(3, 60 * 60_000, cfg({ aging: { ...config.aging, enabled: false } }))).toBe(3);
     expect(effectivePriority(2, 60 * 60_000, cfg({ aging: { ...config.aging, minTier: 2 } }))).toBe(2);
+  });
+
+  it("aging floor never worsens the base tier", () => {
+    const waited = 120 * 60_000;
+    const floor2 = cfg({ aging: { enabled: true, afterMinutes: 20, step: 1, minTier: 2 } });
+    const floor0 = cfg({ aging: { enabled: true, afterMinutes: 20, step: 1, minTier: 0 } });
+    const floor5 = cfg({ aging: { enabled: true, afterMinutes: 20, step: 1, minTier: 5 } });
+    expect(effectivePriority(0, waited, floor2)).toBe(0);
+    expect(effectivePriority(1, waited, floor2)).toBe(1);
+    expect(effectivePriority(4, waited, floor2)).toBe(2);
+    expect(effectivePriority(4, waited, floor0)).toBe(0);
+    expect(effectivePriority(3, waited, floor5)).toBe(3);
+    for (const base of [0, 1, 4, 9]) {
+      for (const config of [floor0, floor2, floor5]) {
+        expect(agingBoost(base, waited, config)).toBeGreaterThanOrEqual(0);
+      }
+    }
+  });
+
+  it("rank keeps P0/P1 above an aged P4 even with a high floor", () => {
+    const now = Date.now();
+    const config = cfg({ aging: { enabled: true, afterMinutes: 20, step: 1, minTier: 2 } });
+    const list = rank(
+      [
+        subject({ id: "p4", createdAt: now - 120 * 60_000 }),
+        subject({ id: "p1", createdAt: now - 120 * 60_000 }),
+        subject({ id: "p0", createdAt: now - 120 * 60_000 }),
+      ],
+      cfg({ ...config, overrides: { p4: 4, p1: 1, p0: 0 } }),
+      now,
+    );
+    expect(list.map((entry) => [entry.subject.id, entry.effective, entry.boost])).toEqual([
+      ["p0", 0, 0],
+      ["p1", 1, 0],
+      ["p4", 2, 2],
+    ]);
   });
 
   it("ranks by effective priority then FIFO", () => {

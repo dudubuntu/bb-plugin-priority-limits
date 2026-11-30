@@ -14,13 +14,14 @@ export interface ThreadRowLike {
 }
 
 export interface SaturationInput {
-  running: number;
-  limit: number | null;
+  runningGlobal: number;
+  globalLimit: number | null;
+  runningHost: number;
+  hostLimit: number | null;
+  hostName: string | null;
   queuedThreads: number;
   queuedMessages: number;
   errorThreads: number;
-  hostName: string | null;
-  overSubscribed?: boolean;
 }
 
 export interface Saturation {
@@ -36,11 +37,14 @@ export interface Saturation {
 }
 
 export function computeSaturation(input: SaturationInput): Saturation {
-  const limit = input.limit;
-  const running = input.running;
-  const free = limit === null ? Number.POSITIVE_INFINITY : Math.max(0, limit - running);
-  const overSubscribed = input.overSubscribed ?? (limit !== null && running > limit);
-  const resource = input.hostName ?? "all hosts";
+  const freeGlobal = input.globalLimit === null ? Number.POSITIVE_INFINITY : input.globalLimit - input.runningGlobal;
+  const freeHost = input.hostLimit === null ? Number.POSITIVE_INFINITY : input.hostLimit - input.runningHost;
+  const hostIsLimiting = freeHost < freeGlobal;
+  const limit = hostIsLimiting ? input.hostLimit : input.globalLimit;
+  const running = hostIsLimiting ? input.runningHost : input.runningGlobal;
+  const free = Math.max(0, Math.min(freeGlobal, freeHost));
+  const overSubscribed = input.hostLimit !== null && input.runningHost > input.hostLimit;
+  const resource = hostIsLimiting ? (input.hostName ?? "host") : "all hosts";
   let banner: string | null = null;
   if (overSubscribed && limit !== null) {
     const mustFinish = running - limit + 1;
