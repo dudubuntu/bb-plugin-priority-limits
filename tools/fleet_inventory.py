@@ -17,10 +17,11 @@ import os
 import re
 import subprocess
 import sys
+import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 
-PROBE = "\n".join([
+PROBE = "; ".join([
     "LOAD=$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || sysctl -n vm.loadavg 2>/dev/null | awk '{print $2}')",
     "NPROC=$(nproc 2>/dev/null || sysctl -n hw.ncpu 2>/dev/null || getconf _NPROCESSORS_ONLN 2>/dev/null)",
     "MEMTOTAL_KB=$(awk '/^MemTotal:/{print $2}' /proc/meminfo 2>/dev/null)",
@@ -75,7 +76,7 @@ def parse_probe(raw: str) -> dict | None:
     mem_available = marker("MEMAVAIL") or (m.group(1) if (m := re.search(r"^MemAvailable:\s*(\d+)\s*kB", raw, re.MULTILINE)) else None)
     disk_fields = disk.split()
     try:
-        return {
+        row = {
             "load1": float(load) if load else None,
             "nproc": int(nproc) if nproc else None,
             "memTotalMb": round(int(mem_total) / 1024) if mem_total else None,
@@ -86,6 +87,9 @@ def parse_probe(raw: str) -> dict | None:
         }
     except (TypeError, ValueError):
         return None
+    if any(row[key] is None for key in ("load1", "nproc", "memAvailableMb", "diskFreeGb")):
+        return None
+    return row
 
 
 def machine_resources(machine: dict) -> dict:
@@ -95,16 +99,23 @@ def machine_resources(machine: dict) -> dict:
         "bb", "terminal", "run", "--machine", machine["id"], "--cwd", "/tmp",
         "--timeout", "25s", "--", "sh", "-c", PROBE,
     ]
-    code, out, err = run(command, timeout=90)
-    if code == 124:
-        # The local daemon occasionally does not answer while another bb call is
-        # in flight; one retry is cheaper than a false "no resources" row.
+    code, out, err = 0, "", ""
+    closed: list[str] = []
+    parsed = None
+    for _attempt in range(3):
         code, out, err = run(command, timeout=90)
-    closed = close_hanging_terminal(out + err)
-    parsed = parse_probe(out)
-    result: dict = {"resources": parsed, "exitCode": code, "closedTerminal": closed}
+        hanging = close_hanging_terminal(out + err)
+        if hanging:
+            closed.append(hanging)
+        parsed = parse_probe(out)
+        if code != 124 and parsed is not None:
+            break
+        # The local daemon occasionally answers with a truncated tail while
+        # another bb call is in flight; retry rather than report a false row.
+        time.sleep(2)
+    result: dict = {"resources": parsed, "exitCode": code, "closedTerminal": closed or None}
     if parsed is None:
-        result["error"] = (err or out).strip()[:500]
+        result["error"] = (err or out).strip()[-500:]
     return result
 
 
