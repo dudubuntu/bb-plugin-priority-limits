@@ -21,6 +21,7 @@
     "skipLibCheck": false
   },
   "include": [
+    "fleet.ts",
     "server.ts",
     "host.ts",
     "contract.ts",

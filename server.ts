@@ -29,6 +29,26 @@ import {
   createReservationStore,
 } from "./engine.js";
 import { effectivePriority, resolvePriority, rank, waitSince } from "./priority.js";
+import {
+  DEFAULT_FLEET_REGISTRY,
+  TELEMETRY_COMMAND,
+  TELEMETRY_END_MARKER,
+  fleetHostSchema,
+  fleetProjectSchema,
+  fleetRegistrySchema,
+  isStale,
+  loadFleetRegistry,
+  parseTelemetry,
+  place,
+  pushHistory,
+  type FleetHostState,
+  type FleetMode,
+  type FleetRegistry,
+  type FleetRequest,
+  type FleetState,
+  type HostTelemetry,
+  type Placement,
+} from "./fleet.js";
 import { computeSaturation, groupByThread, isArchived, planPrune, type QueueRowLike } from "./diagnostics.js";
 import {
   humanReason,
@@ -47,6 +67,15 @@ const MAX_REASON = 200;
 const SHADOW_BUFFER = 1000;
 const CACHE_MS = 1000;
 const THREAD_CACHE_MS = 30_000;
+const FLEET_KEY = "fleet-registry";
+const FLEET_DECISIONS_KEY = "fleet-decisions";
+const FLEET_SPAWN_KEYS_KEY = "fleet-spawn-keys";
+const FLEET_DECISIONS_MAX = 500;
+const FLEET_SPAWN_KEYS_MAX = 500;
+const PROVIDER_CACHE_MS = 10 * 60_000;
+const PROBE_TIMEOUT_MS = 30_000;
+const PROBE_POLL_MS = 500;
+const TELEMETRY_INTERVAL_MS = 60_000;
 
 const ruleInputSchema = z.object({
   id: z.string().optional(),
@@ -78,6 +107,29 @@ const shadowDecisionSchema = z.object({
   human: z.string(),
   raw: z.string().optional(),
 }).strict();
+
+const fleetDecisionSchema = z.object({
+  ts: z.number(),
+  mode: z.enum(["off", "shadow", "enforce"]),
+  threadId: z.string().nullable(),
+  key: z.string().nullable(),
+  request: z.object({
+    projectId: z.string().nullable(),
+    cls: z.string(),
+    provider: z.string().nullable(),
+    parentHostId: z.string().nullable(),
+    needs: z.array(z.string()),
+    explicitMachine: z.string().nullable(),
+  }).strict(),
+  hostId: z.string(),
+  reason: z.string(),
+  fallback: z.boolean(),
+  scores: z.array(z.object({
+    hostId: z.string(), score: z.number().nullable(), eliminated: z.string().nullable(),
+  }).strict()),
+}).strict();
+
+type FleetDecision = z.infer<typeof fleetDecisionSchema>;
 
 const rankedRowSchema = z.object({
   threadId: z.string(), title: z.string(), base: z.number(), boost: z.number(),
@@ -146,6 +198,23 @@ export const rpcContract = defineRpcContract({
       free: z.number(), higher: z.number(), equalAndOlder: z.number(), queueLen: z.number(), reason: z.string(),
       reasonHuman: z.string(), priorityLabel: z.string(), ahead: z.array(rankedRowSchema),
       hostName: z.string().nullable(), running: z.boolean(),
+    }),
+  },
+  place: {
+    input: z.object({
+      projectId: z.string().nullable().optional(),
+      class: z.string().max(200).optional(),
+      provider: z.string().max(200).nullable().optional(),
+      parentThreadId: z.string().nullable().optional(),
+      needs: z.array(z.string().max(200)).max(64).optional(),
+      machine: z.string().max(200).nullable().optional(),
+    }).strict(),
+    output: z.object({
+      hostId: z.string(), reason: z.string(), fallback: z.boolean(),
+      mode: z.enum(["off", "shadow", "enforce"]),
+      scores: z.array(z.object({
+        hostId: z.string(), score: z.number().nullable(), eliminated: z.string().nullable(),
+      }).strict()),
     }),
   },
   searchThreads: {
@@ -235,6 +304,297 @@ export default async function plugin(bb: BbPluginApi) {
   const hostClient = bb.hosts.experimental_client({ contract: capacityContract });
   const reservedGrants: ReservationStore = createReservationStore(config.reservationTtlMs);
   const shadowLog: ShadowDecisionLike[] = [];
+
+  // ---------------------------------------------------------------- fleet
+  let fleet: FleetRegistry = loadFleetRegistry(await bb.storage.kv.get(FLEET_KEY));
+  let fleetDecisions: FleetDecision[] =
+    z.array(fleetDecisionSchema).safeParse(await bb.storage.kv.get(FLEET_DECISIONS_KEY)).data ?? [];
+  let fleetSpawnKeys: Record<string, string> =
+    z.record(z.string(), z.string()).safeParse(await bb.storage.kv.get(FLEET_SPAWN_KEYS_KEY)).data ?? {};
+  const telemetrySamples = new Map<string, { latest: HostTelemetry | null; history: HostTelemetry[] }>();
+  const providerCache = new Map<string, { at: number; value: string[] | null }>();
+  let fleetLastChoice: string | null = null;
+  let fleetWriteChain: Promise<void> = Promise.resolve();
+
+  async function saveFleet(next: FleetRegistry, updatedBy: FleetRegistry["updatedBy"]): Promise<void> {
+    const parsed = fleetRegistrySchema.parse({ ...next, version: 1, updatedAt: Date.now(), updatedBy });
+    await bb.storage.kv.set(FLEET_KEY, parsed);
+    fleet = parsed;
+  }
+
+  function recordDecision(entry: FleetDecision): Promise<void> {
+    fleetDecisions.push(entry);
+    if (fleetDecisions.length > FLEET_DECISIONS_MAX) {
+      fleetDecisions = fleetDecisions.slice(fleetDecisions.length - FLEET_DECISIONS_MAX);
+    }
+    const snapshot = fleetDecisions;
+    fleetWriteChain = fleetWriteChain
+      .catch(() => undefined)
+      .then(async () => {
+        await bb.storage.kv.set(FLEET_DECISIONS_KEY, snapshot);
+      });
+    return fleetWriteChain;
+  }
+
+  async function rememberSpawnKey(key: string, threadId: string): Promise<void> {
+    fleetSpawnKeys[key] = threadId;
+    const entries = Object.entries(fleetSpawnKeys);
+    if (entries.length > FLEET_SPAWN_KEYS_MAX) {
+      fleetSpawnKeys = Object.fromEntries(entries.slice(entries.length - FLEET_SPAWN_KEYS_MAX));
+    }
+    await bb.storage.kv.set(FLEET_SPAWN_KEYS_KEY, fleetSpawnKeys);
+  }
+
+  function telemetryOf(hostId: string): HostTelemetry | null {
+    return telemetrySamples.get(hostId)?.latest ?? null;
+  }
+
+  async function providersForHosts(hosts: { id: string }[]): Promise<Map<string, string[] | null>> {
+    const result = new Map<string, string[] | null>();
+    for (const host of hosts) {
+      const cached = providerCache.get(host.id);
+      if (cached !== undefined && Date.now() - cached.at < PROVIDER_CACHE_MS) {
+        result.set(host.id, cached.value);
+        continue;
+      }
+      try {
+        const status = await bb.sdk.hosts.providerCliStatus({ hostId: host.id });
+        const value = Object.entries(status)
+          .filter(([, entry]) => entry.installed)
+          .map(([id]) => id)
+          .sort();
+        providerCache.set(host.id, { at: Date.now(), value });
+        result.set(host.id, value);
+      } catch {
+        providerCache.set(host.id, { at: Date.now(), value: null });
+        result.set(host.id, null);
+      }
+    }
+    return result;
+  }
+
+  async function buildFleetState(now: number, request: FleetRequest): Promise<FleetState> {
+    const [hosts, running] = await Promise.all([bb.sdk.hosts.list(), readRunning(now)]);
+    type ProjectRow = { id: string; gitRemoteUrl: string | null; sources: { hostId: string; path: string }[] };
+    let projects: ProjectRow[] = [];
+    try {
+      projects = (await bb.sdk.projects.list({ includePersonal: true })) as ProjectRow[];
+    } catch {
+      projects = [];
+    }
+    const project = request.projectId === null ? undefined : projects.find((entry) => entry.id === request.projectId);
+    const projectConfig = request.projectId === null ? undefined : fleet.projects[request.projectId];
+    const providers = request.provider === null
+      ? null
+      : await providersForHosts(hosts.filter((host) => host.status === "connected"));
+    return {
+      hosts: hosts.map((host) => {
+        const hostSettings = fleet.hosts[host.id] ?? fleetHostSchema.parse({});
+        return {
+          id: host.id,
+          name: host.name,
+          status: host.status,
+          labels: hostSettings.labels,
+          assets: hostSettings.assets,
+          drain: hostSettings.drain,
+          maxBrowsers: hostSettings.maxBrowsers,
+          ramPerAgentMb: hostSettings.ramPerAgentMb,
+          limit: resolveHostLimit(config, host.id, capacities.get(host.id) ?? null),
+          running: running.filter((entry) => entry.hostId === host.id).length,
+          telemetry: telemetryOf(host.id),
+          providers: providers?.get(host.id) ?? null,
+          projectSource: request.projectId !== null && (project?.sources ?? []).some((source) => source.hostId === host.id),
+          errorRate24h: null,
+        } satisfies FleetHostState;
+      }),
+      projectHome: projectConfig?.home ?? null,
+      projectPortable: projectConfig?.portable ?? false,
+      projectHasRemote: project?.gitRemoteUrl != null,
+      weights: fleet.weights,
+      lastChoice: fleetLastChoice,
+      now,
+    };
+  }
+
+  async function resolveHostId(value: string): Promise<string> {
+    const hosts = await bb.sdk.hosts.list();
+    const byId = hosts.find((host) => host.id === value);
+    if (byId !== undefined) return byId.id;
+    const byName = hosts.filter((host) => host.name === value);
+    if (byName.length === 1) return byName[0]!.id;
+    if (byName.length > 1) throw new Error(`Machine name "${value}" is ambiguous; use an id`);
+    throw new Error(`Unknown machine "${value}"`);
+  }
+
+  async function placeRequest(input: {
+    projectId: string | null;
+    cls: string;
+    provider: string | null;
+    parentThreadId: string | null;
+    needs: string[];
+    machine: string | null;
+    threadId: string | null;
+    key: string | null;
+    record: boolean;
+  }): Promise<{ placement: Placement; request: FleetRequest; mode: FleetMode }> {
+    const now = Date.now();
+    let parentHostId: string | null = null;
+    if (input.parentThreadId !== null) {
+      const parent = await readThread(input.parentThreadId, now);
+      parentHostId = parent?.hostId ?? null;
+    }
+    const explicitMachine = input.machine === null ? null : await resolveHostId(input.machine);
+    const request: FleetRequest = {
+      projectId: input.projectId,
+      cls: input.cls,
+      provider: input.provider,
+      parentHostId,
+      needs: input.needs,
+      explicitMachine,
+      threadId: input.threadId,
+    };
+    const state = await buildFleetState(now, request);
+    const placement = place(request, state);
+    if (placement.hostId !== "") fleetLastChoice = placement.hostId;
+    if (input.record && fleet.mode !== "off") {
+      await recordDecision(makeDecision(placement, request, fleet.mode, input.threadId, input.key, now));
+    }
+    return { placement, request, mode: fleet.mode };
+  }
+
+  function makeDecision(
+    placement: Placement,
+    request: FleetRequest,
+    mode: FleetMode,
+    threadId: string | null,
+    key: string | null,
+    ts: number,
+  ): FleetDecision {
+    return {
+      ts,
+      mode,
+      threadId,
+      key,
+      request: {
+        projectId: request.projectId,
+        cls: request.cls,
+        provider: request.provider,
+        parentHostId: request.parentHostId,
+        needs: request.needs,
+        explicitMachine: request.explicitMachine,
+      },
+      hostId: placement.hostId,
+      reason: placement.reason,
+      fallback: placement.fallback,
+      scores: placement.scores,
+    };
+  }
+
+  async function spawnPlaced(options: Record<string, string | boolean>): Promise<{ threadId: string; placement: Placement | null; reused: boolean }> {
+    const key = typeof options.key === "string" ? options.key : null;
+    if (key !== null && fleetSpawnKeys[key] !== undefined) {
+      return { threadId: fleetSpawnKeys[key]!, placement: null, reused: true };
+    }
+    const projectId = typeof options.project === "string" ? options.project : "";
+    if (projectId === "") throw new Error("--project is required");
+    const prompt = typeof options.prompt === "string" ? options.prompt : "";
+    if (prompt === "") throw new Error("--prompt is required");
+    const machine = typeof options.machine === "string" ? options.machine : null;
+    const { placement, request } = await placeRequest({
+      projectId,
+      cls: typeof options.class === "string" ? options.class : "unknown",
+      provider: typeof options.provider === "string" ? options.provider : null,
+      parentThreadId: typeof options.parent === "string" ? options.parent : null,
+      needs: typeof options.needs === "string" ? options.needs.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "") : [],
+      machine,
+      threadId: null,
+      key,
+      record: false,
+    });
+    const targetHostId = machine !== null ? await resolveHostId(machine) : placement.hostId;
+    const project = await bb.sdk.projects.get({ projectId });
+    const source = project.sources.find((entry) => entry.hostId === targetHostId);
+    if (source === undefined) {
+      throw new Error(
+        `No source of project ${projectId} on ${targetHostId}; add one with "bb project source add ${projectId} --machine ${targetHostId} --clone"`,
+      );
+    }
+    const thread = await bb.sdk.threads.spawn({
+      projectId,
+      environment: { type: "host", hostId: targetHostId, workspace: { type: "unmanaged", path: source.path } },
+      prompt,
+      ...(typeof options.title === "string" ? { title: options.title } : {}),
+      ...(typeof options.provider === "string" ? { providerId: options.provider } : {}),
+      ...(typeof options.model === "string" ? { model: options.model } : {}),
+      ...(typeof options["reasoning-level"] === "string" ? { reasoningLevel: options["reasoning-level"] } : {}),
+      ...(typeof options.parent === "string" ? { parentThreadId: options.parent } : {}),
+    });
+    if (key !== null) await rememberSpawnKey(key, thread.id);
+    if (fleet.mode !== "off") {
+      await recordDecision(makeDecision(placement, request, fleet.mode, thread.id, key, Date.now()));
+    }
+    return { threadId: thread.id, placement, reused: false };
+  }
+
+  function sleep(ms: number, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve) => {
+      if (signal?.aborted) {
+        resolve();
+        return;
+      }
+      const timer = setTimeout(resolve, ms);
+      signal?.addEventListener("abort", () => { clearTimeout(timer); resolve(); }, { once: true });
+    });
+  }
+
+  async function probeHost(hostId: string, signal: AbortSignal): Promise<HostTelemetry | null> {
+    const session = await bb.sdk.terminals.create({
+      cols: 200,
+      rows: 50,
+      title: `fleet telemetry ${hostId}`,
+      scope: { kind: "host_path", hostId, cwd: "/tmp" },
+      start: { mode: "command", command: TELEMETRY_COMMAND },
+    });
+    try {
+      const deadline = Date.now() + PROBE_TIMEOUT_MS;
+      let text = "";
+      let sinceSeq: number | undefined;
+      while (!signal.aborted && Date.now() < deadline) {
+        const output = await bb.sdk.terminals.output({ terminalId: session.id, sinceSeq });
+        for (const chunk of output.chunks) text += Buffer.from(chunk.dataBase64, "base64").toString("utf8");
+        sinceSeq = output.nextSeq;
+        if (text.length > 64_000) text = text.slice(text.length - 64_000);
+        if (text.includes(TELEMETRY_END_MARKER)) return parseTelemetry(text, hostId, Date.now());
+        if (output.status === "exited" || output.status === "disconnected") break;
+        await sleep(PROBE_POLL_MS, signal);
+      }
+      return text.includes(TELEMETRY_END_MARKER) ? parseTelemetry(text, hostId, Date.now()) : null;
+    } finally {
+      try {
+        await bb.sdk.terminals.close({ terminalId: session.id, mode: "force" });
+      } catch (error) {
+        bb.log.warn(`Could not close telemetry terminal ${session.id}: ${String(error)}`);
+      }
+    }
+  }
+
+  async function sampleFleet(signal: AbortSignal): Promise<void> {
+    const hosts = (await bb.sdk.hosts.list()).filter((host) => host.status === "connected");
+    for (const host of hosts) {
+      if (signal.aborted) return;
+      try {
+        const sample = await probeHost(host.id, signal);
+        const previous = telemetrySamples.get(host.id);
+        telemetrySamples.set(host.id, {
+          latest: sample,
+          history: sample === null ? (previous?.history ?? []) : pushHistory(previous?.history ?? [], sample),
+        });
+        if (sample === null) bb.log.warn(`Telemetry probe returned nothing for ${host.id}`);
+      } catch (error) {
+        if (!signal.aborted) bb.log.warn(`Telemetry probe failed for ${host.id}: ${String(error)}`);
+      }
+    }
+  }
 
   const cache: {
     running: { at: number; value: { id: string; hostId: string | null }[] } | null;
@@ -738,6 +1098,68 @@ export default async function plugin(bb: BbPluginApi) {
     return { scanned: rows.length, archived: archived.length, kept: kept.length, deleted, failed, sample, dryRun: dryRun || !yes };
   }
 
+  function csv(value: string): string[] {
+    return value.split(",").map((entry) => entry.trim()).filter((entry) => entry !== "");
+  }
+
+  function parseBool(value: string | boolean, flag: string): boolean | null {
+    const text = String(value).toLowerCase();
+    if (text === "true" || text === "1" || text === "on") return true;
+    if (text === "false" || text === "0" || text === "off") return false;
+    return null;
+  }
+
+  async function fleetStatus() {
+    const hosts = await bb.sdk.hosts.list();
+    const now = Date.now();
+    return {
+      mode: fleet.mode,
+      weights: fleet.weights,
+      hosts: hosts.map((host) => {
+        const settings = fleet.hosts[host.id] ?? fleetHostSchema.parse({});
+        const sample = telemetryOf(host.id);
+        return {
+          id: host.id,
+          name: host.name,
+          status: host.status,
+          labels: settings.labels,
+          assets: settings.assets,
+          drain: settings.drain,
+          maxBrowsers: settings.maxBrowsers,
+          ramPerAgentMb: settings.ramPerAgentMb,
+          limit: resolveHostLimit(config, host.id, capacities.get(host.id) ?? null),
+          telemetry: sample,
+          stale: isStale(sample, now),
+        };
+      }),
+      projects: fleet.projects,
+    };
+  }
+
+  function fleetReport(hours: number) {
+    const since = Date.now() - hours * 3_600_000;
+    const rows = fleetDecisions.filter((entry) => entry.ts >= since);
+    const count = (values: string[]) => {
+      const out: Record<string, number> = {};
+      for (const value of values) out[value] = (out[value] ?? 0) + 1;
+      return out;
+    };
+    return {
+      mode: fleet.mode,
+      hours,
+      total: rows.length,
+      byHost: count(rows.map((row) => row.hostId || "-")),
+      byClass: count(rows.map((row) => row.request.cls)),
+      byMode: count(rows.map((row) => row.mode)),
+      fallbacks: rows.filter((row) => row.fallback).length,
+      topReasons: Object.entries(count(rows.map((row) => row.reason)))
+        .sort((a, b) => b[1] - a[1])
+        .slice(0, 10)
+        .map(([reason, count]) => ({ reason, count })),
+      recent: rows.slice(-20),
+    };
+  }
+
   bb.rpc.register(rpcContract, {
     getState: async () => publicState(),
     getConfiguration: () => config,
@@ -746,6 +1168,26 @@ export default async function plugin(bb: BbPluginApi) {
       return config;
     },
     explain: async ({ threadId }) => explain(threadId),
+    place: async (input) => {
+      const { placement, mode } = await placeRequest({
+        projectId: input.projectId ?? null,
+        cls: input.class ?? "unknown",
+        provider: input.provider ?? null,
+        parentThreadId: input.parentThreadId ?? null,
+        needs: input.needs ?? [],
+        machine: input.machine ?? null,
+        threadId: null,
+        key: null,
+        record: true,
+      });
+      return {
+        hostId: placement.hostId,
+        reason: placement.reason,
+        fallback: placement.fallback,
+        mode,
+        scores: placement.scores.map((row) => ({ hostId: row.hostId, score: row.score, eliminated: row.eliminated })),
+      };
+    },
     addRule: async (input) => {
       const candidate: Rule = {
         id: input.id?.trim() || newRuleId(), enabled: input.enabled ?? true,
@@ -825,6 +1267,15 @@ export default async function plugin(bb: BbPluginApi) {
     "bb priority import-limits",
     "bb priority shadow-report",
     "bb priority reset",
+    "bb priority place --project P --class C [--provider X] [--parent T] [--machine M] [--needs a,b] [--json]",
+    "bb priority spawn --project P --prompt TEXT [--class C] [--provider X] [--model M] [--reasoning-level L] [--parent T] [--machine M] [--key K] [--title T] [--json]",
+    "bb priority fleet status [--json]",
+    "bb priority fleet mode off|shadow|enforce",
+    "bb priority fleet set-labels <hostId> [--labels a,b] [--assets x,y] [--max-browsers N] [--ram-per-agent MB] [--drain true|false]",
+    "bb priority fleet drain|undrain <hostId>",
+    "bb priority fleet project-home <projectId> [<hostId>] [--portable true|false]",
+    "bb priority fleet telemetry [--json]",
+    "bb priority fleet report [--hours N] [--json]",
   ].join("\n");
 
   function parseOptions(args: string[]): { positional: string[]; options: Record<string, string | boolean> } {
@@ -975,13 +1426,17 @@ export default async function plugin(bb: BbPluginApi) {
         case "explain": {
           if (subcommand === undefined) return fail("Usage: bb priority explain <threadId>");
           const result = await explain(subcommand);
+          const placement = [...fleetDecisions].reverse().find((entry) => entry.threadId === subcommand) ?? null;
           const text = [
             `${result.title}: P${result.effective} (base P${result.base}, boost ${result.boost})`,
             `Rule: ${result.rule ?? (result.override ? "thread override" : "default")}`,
             `Limiting: ${result.limitingResource ?? "none"}; free ${result.free}; higher ${result.higher}; equal-older ${result.equalAndOlder}`,
             `Reason: ${result.reason}`,
+            ...(placement === null
+              ? []
+              : [`Placement: ${placement.hostId || "-"} (${placement.request.cls}, ${placement.mode}) — ${placement.reason}`]),
           ].join("\n");
-          return emit(result, text, options);
+          return emit(placement === null ? result : { ...result, placement }, text, options);
         }
         case "next": {
           const limitRaw = Number(options.limit ?? 10);
@@ -1067,6 +1522,135 @@ export default async function plugin(bb: BbPluginApi) {
           const lines = shadowLog.slice(-100);
           return emit(lines, lines.join("\n") || "No shadow decisions yet.", options);
         }
+        case "place": {
+          try {
+            const { placement, mode } = await placeRequest({
+              projectId: typeof options.project === "string" ? options.project : null,
+              cls: typeof options.class === "string" ? options.class : "unknown",
+              provider: typeof options.provider === "string" ? options.provider : null,
+              parentThreadId: typeof options.parent === "string" ? options.parent : null,
+              needs: typeof options.needs === "string" ? csv(options.needs) : [],
+              machine: typeof options.machine === "string" ? options.machine : null,
+              threadId: null,
+              key: null,
+              record: true,
+            });
+            const text = `${placement.hostId || "-"}: ${placement.reason}${placement.fallback ? " (fallback)" : ""} [mode ${mode}]`;
+            return emit({ hostId: placement.hostId, reason: placement.reason, fallback: placement.fallback, mode, scores: placement.scores }, text, options);
+          } catch (error) {
+            return fail(String(error instanceof Error ? error.message : error));
+          }
+        }
+        case "spawn": {
+          try {
+            const result = await spawnPlaced(options);
+            const text = result.reused
+              ? `Reused ${result.threadId} for key ${String(options.key)}`
+              : `Spawned ${result.threadId} on ${result.placement?.hostId ?? "-"}`;
+            return emit(result, text, options);
+          } catch (error) {
+            return fail(String(error instanceof Error ? error.message : error));
+          }
+        }
+        case "fleet": {
+          if (subcommand === undefined || subcommand === "status") {
+            const status = await fleetStatus();
+            const text = [
+              `Fleet mode: ${status.mode}`,
+              ...status.hosts.map((host) => {
+                const sample = host.telemetry;
+                const resources = sample === null
+                  ? "no telemetry"
+                  : `load ${sample.load1}/${sample.nproc} · RAM ${sample.memAvailableMb}/${sample.memTotalMb} MB · disk ${sample.diskFreeGb}/${sample.diskTotalGb} GB · chrome ${sample.chromeCount}${host.stale ? " · STALE" : ""}`;
+                return `  ${host.name} [${host.status}] ${host.drain ? "DRAIN " : ""}limit ${host.limit} · ${resources} · labels ${host.labels.join(",") || "-"} · assets ${host.assets.join(",") || "-"}`;
+              }),
+            ].join("\n");
+            return emit(status, text, options);
+          }
+          if (subcommand === "mode") {
+            const mode = rest[0];
+            if (mode !== "off" && mode !== "shadow" && mode !== "enforce") return fail("Mode must be off, shadow or enforce.");
+            await saveFleet({ ...fleet, mode }, "cli");
+            return emit({ mode }, `Fleet mode: ${mode}`, options);
+          }
+          if (subcommand === "set-labels" || subcommand === "drain" || subcommand === "undrain") {
+            const hostId = rest[0];
+            if (hostId === undefined) return fail(`Usage: bb priority fleet ${subcommand} <hostId>`);
+            const hosts = await bb.sdk.hosts.list();
+            if (!hosts.some((host) => host.id === hostId)) return fail(`Unknown machine ${hostId}`);
+            const settings = { ...(fleet.hosts[hostId] ?? fleetHostSchema.parse({})) };
+            if (subcommand === "drain") settings.drain = true;
+            else if (subcommand === "undrain") settings.drain = false;
+            else {
+              if (options.labels !== undefined) settings.labels = csv(String(options.labels));
+              if (options.assets !== undefined) settings.assets = csv(String(options.assets));
+              if (options["max-browsers"] !== undefined) {
+                const value = Number(options["max-browsers"]);
+                if (!Number.isInteger(value) || value < 0 || value > 64) return fail("--max-browsers must be 0-64");
+                settings.maxBrowsers = value;
+              }
+              if (options["ram-per-agent"] !== undefined) {
+                const value = Number(options["ram-per-agent"]);
+                if (!Number.isInteger(value) || value < 64) return fail("--ram-per-agent must be at least 64 MB");
+                settings.ramPerAgentMb = value;
+              }
+              if (options.drain !== undefined) {
+                const value = parseBool(options.drain, "drain");
+                if (value === null) return fail("--drain must be true or false");
+                settings.drain = value;
+              }
+            }
+            const parsed = fleetHostSchema.parse(settings);
+            await saveFleet({ ...fleet, hosts: { ...fleet.hosts, [hostId]: parsed } }, "cli");
+            return emit({ hostId, ...parsed }, `${hostId}: ${JSON.stringify(parsed)}`, options);
+          }
+          if (subcommand === "project-home") {
+            const projectId = rest[0];
+            if (projectId === undefined) return fail("Usage: bb priority fleet project-home <projectId> [<hostId>] [--portable true|false]");
+            const current = fleet.projects[projectId] ?? fleetProjectSchema.parse({});
+            let next = { ...current };
+            let changed = false;
+            if (rest[1] !== undefined) { next.home = rest[1] === "-" ? null : rest[1]; changed = true; }
+            if (options.portable !== undefined) {
+              const value = parseBool(options.portable, "portable");
+              if (value === null) return fail("--portable must be true or false");
+              next = { ...next, portable: value };
+              changed = true;
+            }
+            if (!changed) return emit({ projectId, ...current }, `${projectId}: home ${current.home ?? "-"} · portable ${current.portable}`, options);
+            const parsed = fleetProjectSchema.parse(next);
+            await saveFleet({ ...fleet, projects: { ...fleet.projects, [projectId]: parsed } }, "cli");
+            return emit({ projectId, ...parsed }, `${projectId}: home ${parsed.home ?? "-"} · portable ${parsed.portable}`, options);
+          }
+          if (subcommand === "telemetry") {
+            const now = Date.now();
+            const rows = [...telemetrySamples.entries()].map(([hostId, entry]) => ({
+              hostId,
+              latest: entry.latest,
+              stale: isStale(entry.latest, now),
+              ageSeconds: entry.latest === null ? null : Math.round((now - entry.latest.at) / 1000),
+              historyPoints: entry.history.length,
+            }));
+            const text = rows.length === 0
+              ? "No telemetry yet."
+              : rows.map((row) => `${row.hostId}: ${row.latest === null ? "no sample" : `load ${row.latest.load1} · RAM ${row.latest.memAvailableMb} MB free · disk ${row.latest.diskFreeGb} GB · chrome ${row.latest.chromeCount}`}${row.stale ? " (stale)" : ""}`).join("\n");
+            return emit(rows, text, options);
+          }
+          if (subcommand === "report") {
+            const hoursRaw = Number(options.hours ?? 24);
+            const hours = Number.isFinite(hoursRaw) && hoursRaw > 0 ? Math.min(hoursRaw, 24 * 365) : 24;
+            const report = fleetReport(hours);
+            const text = [
+              `Fleet report (${hours}h, mode ${report.mode}): ${report.total} placement decisions`,
+              `By host: ${Object.entries(report.byHost).map(([host, count]) => `${host} ${count}`).join(", ") || "-"}`,
+              `By class: ${Object.entries(report.byClass).map(([cls, count]) => `${cls} ${count}`).join(", ") || "-"}`,
+              `Fallbacks: ${report.fallbacks}`,
+              ...report.topReasons.slice(0, 5).map((row) => `  ${row.count}× ${row.reason}`),
+            ].join("\n");
+            return emit(report, text, options);
+          }
+          return fail(CLI_USAGE);
+        }
         case "reset": {
           await saveConfiguration({ ...DEFAULT_CONFIGURATION, updatedAt: Date.now() }, "cli");
           return emit(config, "Configuration reset", options);
@@ -1092,6 +1676,29 @@ export default async function plugin(bb: BbPluginApi) {
       invalidateCache(entry.threadId);
     });
   }
+
+  let shadowPlaceQueue: Promise<void> = Promise.resolve();
+  bb.events.on("thread.created", ({ thread }) => {
+    if (fleet.mode !== "shadow") return;
+    shadowPlaceQueue = shadowPlaceQueue.catch(() => undefined).then(async () => {
+      try {
+        const { placement } = await placeRequest({
+          projectId: thread.projectId,
+          cls: "unknown",
+          provider: thread.providerId ?? null,
+          parentThreadId: thread.parentThreadId ?? null,
+          needs: [],
+          machine: null,
+          threadId: thread.id,
+          key: null,
+          record: true,
+        });
+        bb.log.info(`fleet shadow ${thread.id}: ${placement.hostId} (${placement.reason})`);
+      } catch (error) {
+        bb.log.warn(`fleet shadow placement failed: ${String(error)}`);
+      }
+    });
+  });
 
   bb.background.service("janitor", {
     async start(signal) {
@@ -1127,6 +1734,19 @@ export default async function plugin(bb: BbPluginApi) {
         } catch (error) {
           if (!signal.aborted) bb.log.warn(`Janitor pass failed: ${String(error)}`);
         }
+      }
+    },
+  });
+
+  bb.background.service("fleet-telemetry", {
+    async start(signal) {
+      while (!signal.aborted) {
+        try {
+          await sampleFleet(signal);
+        } catch (error) {
+          if (!signal.aborted) bb.log.warn(`Fleet telemetry pass failed: ${String(error)}`);
+        }
+        await sleep(TELEMETRY_INTERVAL_MS, signal);
       }
     },
   });

@@ -128,10 +128,46 @@ bb priority prune-archived --holder plugin:concurrency-limit --yes  # explicit o
 bb priority import-limits                # read the builtin config; never writes to it
 bb priority shadow-report
 bb priority reset
+
+bb priority place --project P --class portable:think --json   # where would it go, and why
+bb priority spawn --project P --prompt "…" --class portable:code --key build-42
+bb priority fleet status
+bb priority fleet mode off | shadow | enforce
+bb priority fleet set-labels host_x --labels worker,browser --assets browser:gmail
+bb priority fleet drain host_x | undrain host_x
+bb priority fleet project-home proj_x host_vps --portable true
+bb priority fleet telemetry
+bb priority fleet report --hours 24
 ```
 
 All commands accept `--json`. Changes take effect on the next dispatch pass —
 no restart and no reinstall.
+
+## Fleet routing
+
+`fleet.ts` decides **which machine** a new thread belongs on; the admission hook
+still decides only **whether** it may start. Registry, per-machine labels,
+assets, browser budgets and project homes live in the plugin's settings, so
+nothing is hard-coded to a particular server or laptop.
+
+- Classes: `bound:prod`, `bound:asset:<name>`, `portable:code`,
+  `portable:think`, `heavy`, and anything unknown (unknown goes home).
+- Hard filters: connected, fresh telemetry (≤ 120 s), not drained, class and
+  asset requirements, provider installed, project source present, browser slot,
+  RAM and disk floors.
+- Then weighted scores: free admission slots, available RAM, CPU load, disk,
+  home and parent affinity, error rate. Ties rotate round-robin.
+- Modes: `off` (no journal), `shadow` (journal only, every new thread is
+  evaluated in the background), `enforce` (used by `bb priority spawn`).
+- `decisions.jsonl`-shaped entries are kept in plugin storage; `bb priority
+  fleet report` aggregates them and `bb priority explain <thread>` appends the
+  last placement for that thread.
+
+Telemetry is sampled once a minute per connected machine through one short
+terminal command (`/proc/loadavg`, `MemAvailable`, `df -Pk /`, chrome count,
+`nproc`); every probe terminal is closed in a `finally`. `bb priority spawn`
+needs an existing project source on the chosen machine, so clone first with
+`bb project source add <proj> --machine <m> --clone`.
 
 ## Queue diagnostics
 
