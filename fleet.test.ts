@@ -141,6 +141,24 @@ describe("parseTelemetry", () => {
     expect(parseTelemetry(raw, "h", NOW)).toBeNull();
   });
 
+  it("ignores the echoed command and reads the executed values", () => {
+    const raw = [
+      'echo "FLEET_LOAD $LOAD"',
+      'echo "FLEET_NPROC $NPROC"',
+      'echo "FLEET_DISK $(df -Pk / | tail -1)"',
+      'echo "FLEET_CHROME $CHROME"',
+      "echo FLEET_END",
+      "FLEET_LOAD 0.42",
+      "FLEET_NPROC 8",
+      "MemTotal:        7800000 kB",
+      "MemAvailable:    5900000 kB",
+      "FLEET_DISK /dev/sda3 197807368 12345 183000000 6% /",
+      "FLEET_CHROME 7",
+      "FLEET_END",
+    ].join("\n");
+    expect(parseTelemetry(raw, "h", NOW)).toMatchObject({ load1: 0.42, nproc: 8, chromeCount: 7 });
+  });
+
   it("returns null when a number is garbage", () => {
     expect(parseTelemetry(full.replace("FLEET_LOAD 0.42", "FLEET_LOAD nope"), "h", NOW)).toBeNull();
     expect(parseTelemetry(full.replace("FLEET_NPROC 8", "FLEET_NPROC 0"), "h", NOW)).toBeNull();
@@ -368,6 +386,61 @@ describe("place", () => {
     );
     expect(result.hostId).toBe("lenovo");
     expect(result.fallback).toBe(true);
+  });
+
+  const request = (cls: string, over: Partial<Parameters<typeof place>[0]> = {}) => ({
+    projectId: null,
+    cls,
+    provider: null,
+    parentHostId: null,
+    needs: [],
+    explicitMachine: null,
+    ...over,
+  });
+
+  it("never falls back to a machine that is neither prod-labelled nor the project home", () => {
+    // The only fresh machine is a worker; prod work must not leak onto it even
+    // when the home is drained and therefore unavailable.
+    const result = place(request("bound:prod"), state([vps({ labels: [], drain: true }), lenovo()], { projectHome: "vps" }));
+    expect(result.hostId).toBe("");
+    expect(result.fallback).toBe(true);
+    expect(result.reason).toContain("no usable machine");
+  });
+
+  it("keeps prod on the project home even without a prod label and with stale telemetry", () => {
+    const result = place(
+      request("bound:prod"),
+      state([vps({ labels: [], telemetry: sample({ hostId: "vps", at: NOW - TELEMETRY_STALE_MS - 1 }) }), lenovo()], { projectHome: "vps" }),
+    );
+    expect(result.hostId).toBe("vps");
+    expect(result.fallback).toBe(true);
+  });
+
+  it("only falls back to a machine that holds the bound asset", () => {
+    const result = place(
+      request("bound:asset:tg:vps.session"),
+      state(
+        [vps({ assets: ["tg:vps.session"], telemetry: sample({ hostId: "vps", at: NOW - TELEMETRY_STALE_MS - 1 }) }), lenovo()],
+        { projectHome: "lenovo" },
+      ),
+    );
+    expect(result.hostId).toBe("vps");
+  });
+
+  it("does not relax a drain for a bound asset", () => {
+    const result = place(
+      request("bound:asset:tg:vps.session"),
+      state([vps({ assets: ["tg:vps.session"], drain: true }), lenovo()], { projectHome: "lenovo" }),
+    );
+    expect(result.hostId).toBe("");
+  });
+
+  it("does not fall back to a machine without the project source", () => {
+    const result = place(
+      request("portable:think"),
+      state([vps({ projectSource: false }), lenovo({ projectSource: false })], { projectHome: "vps", projectHasRemote: false }),
+    );
+    expect(result.hostId).toBe("");
   });
 
   it("returns no machine when the home is drained and nothing else is usable", () => {

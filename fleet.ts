@@ -147,9 +147,14 @@ export const TELEMETRY_COMMAND = [
 ].join("\n");
 
 function markerValue(raw: string, name: string): string | null {
-  const match = new RegExp(`FLEET_${name}[ \\t]*([^\\r\\n]*)`, "u").exec(raw);
-  if (match === null) return null;
-  return (match[1] ?? "").trim();
+  // A terminal echoes the command before it runs it, so `echo "FLEET_LOAD $LOAD"`
+  // appears ahead of the real `FLEET_LOAD 0.4`. The last occurrence is the
+  // executed output, never the echoed input.
+  const pattern = new RegExp(`FLEET_${name}[ \\t]*([^\\r\\n]*)`, "gu");
+  let last: string | null = null;
+  let match: RegExpExecArray | null;
+  while ((match = pattern.exec(raw)) !== null) last = (match[1] ?? "").trim();
+  return last;
 }
 
 function finiteNumber(value: string | null): number | null {
@@ -315,13 +320,57 @@ function rotated(hosts: FleetHostState[], lastChoice: string | null): FleetHostS
   return [...hosts.slice(index + 1), ...hosts.slice(0, index + 1)];
 }
 
-function fallbackPlacement(state: FleetState, reason: string, scores: CandidateScore[]): Placement {
-  const usable = state.hosts.filter((host) => host.status === "connected" && !host.drain);
-  const home = state.projectHome === null ? undefined : state.hosts.find((host) => host.id === state.projectHome);
-  const chosen =
-    (home !== undefined && home.status === "connected" && !home.drain ? home : undefined) ??
-    usable.find((host) => host.labels.includes("prod")) ??
-    usable[0];
+/**
+ * The constraints that survive a fallback. A fallback may relax telemetry and
+ * scores (a machine can be busy or stale), but never the class, an asset, a
+ * drain, or a missing project source: dropping those would silently send prod
+ * work to a random worker or an asset-bound job to a machine without the asset.
+ */
+function hardFailure(
+  host: FleetHostState,
+  request: FleetRequest,
+  parsed: ParsedClass,
+  needs: Set<string>,
+  state: FleetState,
+  allowHomeForProd: boolean,
+): string | null {
+  if (parsed.kind === "bound-prod" && !host.labels.includes("prod")) {
+    const isHome = state.projectHome !== null && host.id === state.projectHome;
+    if (!(allowHomeForProd && isHome)) return "class bound:prod needs label prod";
+  }
+  for (const need of needs) {
+    if (!host.assets.includes(need) && !host.labels.includes(need)) return `missing asset ${need}`;
+  }
+  if (!host.projectSource) {
+    // portable:code may be cloned on a portable project; other classes may be
+    // cloned too, except prod work which must use the real checkout.
+    const cloneable = state.projectHasRemote && (parsed.kind === "portable-code" ? state.projectPortable : parsed.kind !== "bound-prod");
+    if (!cloneable) return "no project source on host";
+  }
+  if (request.provider !== null && host.providers !== null && !host.providers.includes(request.provider)) {
+    return `provider ${request.provider} not installed`;
+  }
+  return null;
+}
+
+function fallbackPlacement(
+  state: FleetState,
+  reason: string,
+  scores: CandidateScore[],
+  request: FleetRequest,
+  parsed: ParsedClass,
+  needs: Set<string>,
+): Placement {
+  const eligible = state.hosts.filter(
+    (host) => host.status === "connected" && !host.drain && hardFailure(host, request, parsed, needs, state, true) === null,
+  );
+  // Prefer a machine that still has a fresh sample, then the project home, then
+  // a prod-labelled machine, then any eligible machine.
+  const fresh = eligible.filter((host) => !isStale(host.telemetry, state.now));
+  const pool = fresh.length > 0 ? fresh : eligible;
+  const home = state.projectHome === null ? undefined : pool.find((host) => host.id === state.projectHome);
+  const prod = parsed.kind === "bound-prod" ? pool.find((host) => host.labels.includes("prod")) : undefined;
+  const chosen = home ?? prod ?? pool[0];
   if (chosen === undefined) return { hostId: "", reason: `${reason}; no usable machine`, scores, fallback: true };
   return { hostId: chosen.id, reason: `${reason}; fell back to ${chosen.name}`, scores, fallback: true };
 }
@@ -357,12 +406,13 @@ export function place(request: FleetRequest, state: FleetState): Placement {
     };
   }
 
-  if (parsed.kind === "unknown") {
-    return fallbackPlacement(state, `unknown class "${parsed.raw}" -> home`, []);
-  }
-
   const needs = new Set(request.needs.filter((need) => need !== ""));
   if (parsed.asset !== null) needs.add(parsed.asset);
+
+  if (parsed.kind === "unknown") {
+    return fallbackPlacement(state, `unknown class "${parsed.raw}" -> home`, [], request, parsed, needs);
+  }
+
   const wantsBrowser =
     parsed.kind === "heavy" ||
     [...needs].some((need) => need.startsWith("browser")) ||
@@ -374,24 +424,9 @@ export function place(request: FleetRequest, state: FleetState): Placement {
     let reason: string | null = null;
     if (host.status !== "connected") reason = `disconnected (${host.status})`;
     else if (host.drain) reason = "drain";
-    else if (isStale(host.telemetry, state.now)) reason = "stale telemetry";
-    else if (parsed.kind === "bound-prod" && !host.labels.includes("prod")) reason = "class bound:prod needs label prod";
     else {
-      for (const need of needs) {
-        if (!host.assets.includes(need) && !host.labels.includes(need)) {
-          reason = `missing asset ${need}`;
-          break;
-        }
-      }
-      if (reason === null && !host.projectSource) {
-        // portable:code may be cloned on a portable project; other classes may
-        // be cloned too, except prod work which must use the real checkout.
-        const cloneable = state.projectHasRemote && (parsed.kind === "portable-code" ? state.projectPortable : parsed.kind !== "bound-prod");
-        if (!cloneable) reason = "no project source on host";
-      }
-      if (reason === null && request.provider !== null && host.providers !== null && !host.providers.includes(request.provider)) {
-        reason = `provider ${request.provider} not installed`;
-      }
+      reason = hardFailure(host, request, parsed, needs, state, false);
+      if (reason === null && isStale(host.telemetry, state.now)) reason = "stale telemetry";
       if (reason === null && wantsBrowser && (host.telemetry?.chromeCount ?? 0) >= host.maxBrowsers) {
         reason = "no browser slot";
       }
@@ -410,7 +445,7 @@ export function place(request: FleetRequest, state: FleetState): Placement {
 
   if (survivors.length === 0) {
     const why = scores.length === 0 ? "no machines known" : `no candidate (${[...new Set(scores.map((row) => row.eliminated).filter((value): value is string => value !== null))].join(", ")})`;
-    return fallbackPlacement(state, why, scores);
+    return fallbackPlacement(state, why, scores, request, parsed, needs);
   }
 
   const weights = state.weights;

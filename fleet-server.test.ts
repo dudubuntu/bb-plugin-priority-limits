@@ -65,12 +65,18 @@ afterEach(async () => {
   for (const fake of disposers.splice(0)) await fake.harness.lifecycle.dispose();
 });
 
-async function boot() {
+async function boot(options: { garbageTelemetry?: boolean; projectSourceHost?: string } = {}) {
   const spawnCalls: Record<string, unknown>[] = [];
   const cloneCalls: Record<string, unknown>[] = [];
   const closedTerminals: string[] = [];
+  const startArgs: unknown[] = [];
+  const inputCalls: unknown[] = [];
+  const terminalHosts = new Map<string, string>();
+  const terminalReads = new Map<string, number>();
+  const project = options.projectSourceHost === undefined
+    ? PROJECT
+    : { ...PROJECT, sources: [{ hostId: options.projectSourceHost, path: "/root/code/a", isDefault: true }] };
   let cloneCount = 0;
-  let currentHost = "";
   const fake: FakePluginHost = createFakePluginHost({
     pluginId: "priority-limits",
     sdk: {
@@ -86,12 +92,12 @@ async function boot() {
         })) as never,
       },
       projects: {
-        list: (async () => [PROJECT]) as never,
+        list: (async () => [project]) as never,
         get: (async ({ projectId }: { projectId: string }) => {
-          if (projectId === "proj_noremote") return { ...PROJECT, id: projectId, gitRemoteUrl: null, sources: [] };
+          if (projectId === "proj_noremote") return { ...project, id: projectId, gitRemoteUrl: null, sources: [] };
           return cloneCount > 0
-            ? { ...PROJECT, sources: [...PROJECT.sources, { hostId: "host_vps", path: "/root/code/a", isDefault: false }] }
-            : PROJECT;
+            ? { ...project, sources: [...project.sources, { hostId: "host_vps", path: "/root/code/a", isDefault: false }] }
+            : project;
         }) as never,
         sources: {
           add: (async (args: Record<string, unknown>) => {
@@ -111,21 +117,61 @@ async function boot() {
         get: (async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: "proj_a" })) as never,
       },
       terminals: {
-        create: (async (args: { scope: { hostId?: string } }) => {
-          currentHost = args.scope.hostId ?? "";
-          return { id: `term_${currentHost}`, hostId: currentHost, status: "running" };
+        create: (async (args: { scope: { hostId?: string }; start?: unknown }) => {
+          const hostId = args.scope.hostId ?? "";
+          const id = `term_${hostId}`;
+          terminalHosts.set(id, hostId);
+          startArgs.push(args.start);
+          return { id, hostId, status: "running" };
         }) as never,
-        input: (async () => ({})) as never,
-        output: (async () => ({
-          chunks: [{ dataBase64: Buffer.from(telemetryText(currentHost)).toString("base64"), seq: 1 }],
-          nextSeq: 2,
-          status: "running",
-          closeReason: null,
-          exitCode: null,
-          truncated: false,
-        })) as never,
+        input: (async (args: unknown) => {
+          inputCalls.push(args);
+          return {};
+        }) as never,
+        output: (async ({ terminalId }: { terminalId: string }) => {
+          const hostId = terminalHosts.get(terminalId) ?? "";
+          const reads = (terminalReads.get(terminalId) ?? 0) + 1;
+          terminalReads.set(terminalId, reads);
+          if (options.garbageTelemetry === true) {
+            return {
+              chunks: [{ dataBase64: Buffer.from("not a telemetry sample\n").toString("base64"), seq: 1 }],
+              nextSeq: 2,
+              status: "exited",
+              closeReason: "process-exit",
+              exitCode: 0,
+              truncated: false,
+            };
+          }
+          if (reads === 1) {
+            // A shell echoes the command before running it; the echoed markers
+            // must not be mistaken for a finished sample.
+            const echoed = [
+              'echo "FLEET_LOAD $LOAD"',
+              'echo "FLEET_DISK $(df -Pk / | tail -1)"',
+              'echo "FLEET_CHROME $CHROME"',
+              "echo FLEET_END",
+            ].join("\n");
+            return {
+              chunks: [{ dataBase64: Buffer.from(echoed).toString("base64"), seq: 1 }],
+              nextSeq: 2,
+              status: "running",
+              closeReason: null,
+              exitCode: null,
+              truncated: false,
+            };
+          }
+          return {
+            chunks: [{ dataBase64: Buffer.from(telemetryText(hostId)).toString("base64"), seq: 2 }],
+            nextSeq: 3,
+            status: "exited",
+            closeReason: "process-exit",
+            exitCode: 0,
+            truncated: false,
+          };
+        }) as never,
         close: (async ({ terminalId }: { terminalId: string }) => {
           closedTerminals.push(terminalId);
+          terminalHosts.delete(terminalId);
           return { id: terminalId };
         }) as never,
       },
@@ -136,7 +182,7 @@ async function boot() {
   await plugin(fake.bb);
   disposers.push(fake);
   const cli = (args: string[]) => fake.harness.behavior.runCli(args);
-  return { fake, cli, spawnCalls, cloneCalls, closedTerminals };
+  return { fake, cli, spawnCalls, cloneCalls, closedTerminals, startArgs, inputCalls };
 }
 
 function json(result: { stdout: string }): any {
@@ -185,6 +231,56 @@ describe("fleet CLI", () => {
     const rows = json(await cli(["fleet", "telemetry", "--json"]));
     expect(rows.every((row: { stale: boolean; latest: unknown }) => row.stale === false && row.latest !== null)).toBe(true);
     expect(closedTerminals.sort()).toEqual(["term_host_lenovo", "term_host_mac", "term_host_vps"]);
+  });
+
+  it("runs the probe as a terminal command instead of typing into a shell", async () => {
+    const { fake, cli, startArgs, inputCalls } = await boot();
+    const service = fake.harness.behavior.runService("fleet-telemetry");
+    try {
+      await waitFor(async () => json(await cli(["fleet", "telemetry", "--json"])).length === 3);
+    } finally {
+      service.controller.abort();
+      await service.done;
+    }
+    expect(inputCalls).toHaveLength(0);
+    expect(startArgs.every((start: any) => start?.mode === "command" && typeof start.command === "string")).toBe(true);
+  });
+
+  it("records the last probe error in fleet status", async () => {
+    const { fake, cli } = await boot({ garbageTelemetry: true });
+    const service = fake.harness.behavior.runService("fleet-telemetry");
+    try {
+      await waitFor(async () => {
+        const status = json(await cli(["fleet", "status", "--json"]));
+        return status.hosts.every((host: { lastError: unknown }) => host.lastError !== null);
+      });
+    } finally {
+      service.controller.abort();
+      await service.done;
+    }
+    const status = json(await cli(["fleet", "status", "--json"]));
+    expect(status.hosts[0].lastError.message).toContain("no telemetry");
+    expect(typeof status.hosts[0].lastError.at).toBe("number");
+    const text = await cli(["fleet", "status"]);
+    expect(text.stdout).toContain("last error");
+  });
+
+  it("uses the source machine as the project home while the registry is empty", async () => {
+    const { fake, cli } = await boot({ projectSourceHost: "host_vps" });
+    const service = fake.harness.behavior.runService("fleet-telemetry");
+    try {
+      await waitFor(async () => json(await cli(["fleet", "telemetry", "--json"])).length === 3);
+      const prod = json(await cli(["place", "--project", "proj_a", "--class", "bound:prod", "--json"]));
+      expect(prod.hostId).toBe("host_vps");
+      // A portable project can be cloned on the other machines, so code work is
+      // scored across them instead of falling back.
+      await cli(["fleet", "project-home", "proj_a", "host_vps", "--portable", "true"]);
+      const code = json(await cli(["place", "--project", "proj_a", "--class", "portable:code", "--json"]));
+      expect(code.fallback).toBe(false);
+    } finally {
+      service.controller.abort();
+      await service.done;
+    }
   });
 
   it("place picks the healthy machine and explains it", async () => {

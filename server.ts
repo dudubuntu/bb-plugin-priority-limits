@@ -311,6 +311,7 @@ export default async function plugin(bb: BbPluginApi) {
   let fleetSpawnKeys: Record<string, string> =
     z.record(z.string(), z.string()).safeParse(await bb.storage.kv.get(FLEET_SPAWN_KEYS_KEY)).data ?? {};
   const telemetrySamples = new Map<string, { latest: HostTelemetry | null; history: HostTelemetry[] }>();
+  const telemetryErrors = new Map<string, { at: number; message: string }>();
   const providerCache = new Map<string, { at: number; value: string[] | null }>();
   let fleetLastChoice: string | null = null;
   let fleetWriteChain: Promise<void> = Promise.resolve();
@@ -398,7 +399,7 @@ export default async function plugin(bb: BbPluginApi) {
 
   async function buildFleetState(now: number, request: FleetRequest): Promise<FleetState> {
     const [hosts, running] = await Promise.all([bb.sdk.hosts.list(), readRunning(now)]);
-    type ProjectRow = { id: string; gitRemoteUrl: string | null; sources: { hostId: string; path: string }[] };
+    type ProjectRow = { id: string; gitRemoteUrl: string | null; sources: { hostId: string; path: string; isDefault?: boolean }[] };
     let projects: ProjectRow[] = [];
     try {
       projects = (await bb.sdk.projects.list({ includePersonal: true })) as ProjectRow[];
@@ -407,6 +408,10 @@ export default async function plugin(bb: BbPluginApi) {
     }
     const project = request.projectId === null ? undefined : projects.find((entry) => entry.id === request.projectId);
     const projectConfig = request.projectId === null ? undefined : fleet.projects[request.projectId];
+    // Until machines carry labels, the project's home is the machine holding its
+    // original source: with an empty registry every project lives on the server.
+    const sourceHost = project?.sources.find((source) => source.isDefault)?.hostId ?? project?.sources[0]?.hostId ?? null;
+    const projectHome = projectConfig?.home ?? (Object.keys(fleet.hosts).length === 0 ? sourceHost : null);
     const providers = request.provider === null
       ? null
       : await providersForHosts(hosts.filter((host) => host.status === "connected"));
@@ -430,7 +435,7 @@ export default async function plugin(bb: BbPluginApi) {
           errorRate24h: null,
         } satisfies FleetHostState;
       }),
-      projectHome: projectConfig?.home ?? null,
+      projectHome,
       projectPortable: projectConfig?.portable ?? false,
       projectHasRemote: project?.gitRemoteUrl != null,
       weights: fleet.weights,
@@ -602,17 +607,17 @@ export default async function plugin(bb: BbPluginApi) {
   }
 
   async function probeHost(hostId: string, signal: AbortSignal): Promise<HostTelemetry | null> {
+    // Run the script as the terminal's own process instead of typing it into an
+    // interactive shell: the shell echoes the input first, and the echoed
+    // `echo "FLEET_LOAD $LOAD"` used to be mistaken for a finished sample.
     const session = await bb.sdk.terminals.create({
       cols: 200,
       rows: 50,
       title: `fleet telemetry ${hostId}`,
       scope: { kind: "host_path", hostId, cwd: "/tmp" },
+      start: { mode: "command", command: TELEMETRY_COMMAND },
     });
     try {
-      await bb.sdk.terminals.input({
-        terminalId: session.id,
-        dataBase64: Buffer.from(`${TELEMETRY_COMMAND}\n`).toString("base64"),
-      });
       const deadline = Date.now() + PROBE_TIMEOUT_MS;
       let text = "";
       let sinceSeq: number | undefined;
@@ -621,11 +626,16 @@ export default async function plugin(bb: BbPluginApi) {
         for (const chunk of output.chunks) text += Buffer.from(chunk.dataBase64, "base64").toString("utf8");
         sinceSeq = output.nextSeq;
         if (text.length > 64_000) text = text.slice(text.length - 64_000);
-        if (text.includes(TELEMETRY_END_MARKER)) return parseTelemetry(text, hostId, Date.now());
+        // Only accept a complete, parsable sample: a half line or an echoed
+        // marker must read as stale, not as a healthy machine.
+        if (text.includes(TELEMETRY_END_MARKER)) {
+          const sample = parseTelemetry(text, hostId, Date.now());
+          if (sample !== null) return sample;
+        }
         if (output.status === "exited" || output.status === "disconnected") break;
         await sleep(PROBE_POLL_MS, signal);
       }
-      return text.includes(TELEMETRY_END_MARKER) ? parseTelemetry(text, hostId, Date.now()) : null;
+      return parseTelemetry(text, hostId, Date.now());
     } finally {
       try {
         await bb.sdk.terminals.close({ terminalId: session.id, mode: "force" });
@@ -635,9 +645,15 @@ export default async function plugin(bb: BbPluginApi) {
     }
   }
 
+  function recordTelemetryError(hostId: string, message: string): void {
+    telemetryErrors.set(hostId, { at: Date.now(), message: message.slice(0, 300) });
+  }
+
   async function sampleFleet(signal: AbortSignal): Promise<void> {
     const hosts = (await bb.sdk.hosts.list()).filter((host) => host.status === "connected");
-    for (const host of hosts) {
+    // Probe in parallel: four serial 30 s timeouts would blow past the 120 s
+    // freshness window before the next pass even starts.
+    await Promise.all(hosts.map(async (host) => {
       if (signal.aborted) return;
       try {
         const sample = await probeHost(host.id, signal);
@@ -646,11 +662,19 @@ export default async function plugin(bb: BbPluginApi) {
           latest: sample ?? previous.latest,
           history: sample === null ? previous.history : pushHistory(previous.history, sample),
         });
-        if (sample === null) bb.log.warn(`Telemetry probe returned nothing for ${host.id}`);
+        if (sample === null) {
+          recordTelemetryError(host.id, `probe returned no telemetry within ${Math.round(PROBE_TIMEOUT_MS / 1000)}s (timeout or unparsable output)`);
+          bb.log.warn(`Telemetry probe returned nothing for ${host.id}`);
+        } else {
+          telemetryErrors.delete(host.id);
+        }
       } catch (error) {
-        if (!signal.aborted) bb.log.warn(`Telemetry probe failed for ${host.id}: ${String(error)}`);
+        if (!signal.aborted) {
+          recordTelemetryError(host.id, String(error));
+          bb.log.warn(`Telemetry probe failed for ${host.id}: ${String(error)}`);
+        }
       }
-    }
+    }));
   }
 
   const cache: {
@@ -1187,6 +1211,7 @@ export default async function plugin(bb: BbPluginApi) {
           limit: resolveHostLimit(config, host.id, capacities.get(host.id) ?? null),
           telemetry: sample,
           stale: isStale(sample, now),
+          lastError: telemetryErrors.get(host.id) ?? null,
         };
       }),
       projects: fleet.projects,
@@ -1616,9 +1641,12 @@ export default async function plugin(bb: BbPluginApi) {
               `Fleet mode: ${status.mode}`,
               ...status.hosts.map((host) => {
                 const sample = host.telemetry;
+                const lastError = host.lastError === null
+                  ? ""
+                  : ` · last error ${Math.round((Date.now() - host.lastError.at) / 1000)}s ago: ${host.lastError.message}`;
                 const resources = sample === null
-                  ? "no telemetry"
-                  : `load ${sample.load1}/${sample.nproc} · RAM ${sample.memAvailableMb}/${sample.memTotalMb} MB · disk ${sample.diskFreeGb}/${sample.diskTotalGb} GB · chrome ${sample.chromeCount}${host.stale ? " · STALE" : ""}`;
+                  ? `no telemetry${lastError}`
+                  : `load ${sample.load1}/${sample.nproc} · RAM ${sample.memAvailableMb}/${sample.memTotalMb} MB · disk ${sample.diskFreeGb}/${sample.diskTotalGb} GB · chrome ${sample.chromeCount}${host.stale ? " · STALE" : ""}${host.stale ? lastError : ""}`;
                 return `  ${host.name} [${host.status}] ${host.drain ? "DRAIN " : ""}limit ${host.limit} · ${resources} · labels ${host.labels.join(",") || "-"} · assets ${host.assets.join(",") || "-"}`;
               }),
             ].join("\n");
@@ -1687,6 +1715,7 @@ export default async function plugin(bb: BbPluginApi) {
               stale: isStale(entry.latest, now),
               ageSeconds: entry.latest === null ? null : Math.round((now - entry.latest.at) / 1000),
               historyPoints: entry.history.length,
+              lastError: telemetryErrors.get(hostId) ?? null,
             }));
             const text = rows.length === 0
               ? "No telemetry yet."
