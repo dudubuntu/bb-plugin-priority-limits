@@ -37,7 +37,8 @@ PROBE = "; ".join([
     'echo "FLEET_MEMTOTAL $MEMTOTAL_KB"',
     'echo "FLEET_MEMAVAIL $MEMAVAIL_KB"',
     'echo "FLEET_DISK $(df -Pk / 2>/dev/null | tail -1)"',
-    'echo "FLEET_CHROME $(pgrep -c chrome 2>/dev/null || pgrep -c -f -i chrome 2>/dev/null || true)"',
+    'CHROME=$(pgrep -x chrome 2>/dev/null | wc -l | tr -d " "); if [ "$CHROME" = "0" ]; then CHROME=$(pgrep -x "Google Chrome" 2>/dev/null | wc -l | tr -d " "); fi',
+    'echo "FLEET_CHROME $CHROME"',
     'echo FLEET_END',
 ])
 

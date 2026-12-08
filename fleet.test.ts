@@ -370,12 +370,13 @@ describe("place", () => {
     expect(result.fallback).toBe(true);
   });
 
-  it("falls back to a prod machine when the home is drained", () => {
+  it("returns no machine when the home is drained and nothing else is usable", () => {
     const result = place(
       { projectId: null, cls: "portable:think", provider: null, parentHostId: null, needs: [], explicitMachine: null },
       state([vps({ drain: true }), lenovo({ status: "disconnected" })], { projectHome: "vps" }),
     );
-    expect(result.hostId).toBe("vps");
+    expect(result.hostId).toBe("");
     expect(result.fallback).toBe(true);
+    expect(result.reason).toContain("no usable machine");
   });
 });

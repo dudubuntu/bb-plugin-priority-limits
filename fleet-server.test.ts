@@ -67,7 +67,9 @@ afterEach(async () => {
 
 async function boot() {
   const spawnCalls: Record<string, unknown>[] = [];
+  const cloneCalls: Record<string, unknown>[] = [];
   const closedTerminals: string[] = [];
+  let cloneCount = 0;
   let currentHost = "";
   const fake: FakePluginHost = createFakePluginHost({
     pluginId: "priority-limits",
@@ -85,7 +87,19 @@ async function boot() {
       },
       projects: {
         list: (async () => [PROJECT]) as never,
-        get: (async () => PROJECT) as never,
+        get: (async ({ projectId }: { projectId: string }) => {
+          if (projectId === "proj_noremote") return { ...PROJECT, id: projectId, gitRemoteUrl: null, sources: [] };
+          return cloneCount > 0
+            ? { ...PROJECT, sources: [...PROJECT.sources, { hostId: "host_vps", path: "/root/code/a", isDefault: false }] }
+            : PROJECT;
+        }) as never,
+        sources: {
+          add: (async (args: Record<string, unknown>) => {
+            cloneCalls.push(args);
+            cloneCount += 1;
+            return { id: "src_clone", hostId: args.hostId, path: "/root/code/a", projectId: args.projectId, isDefault: false };
+          }) as never,
+        },
       },
       threads: {
         listRunning: async () => [],
@@ -122,7 +136,7 @@ async function boot() {
   await plugin(fake.bb);
   disposers.push(fake);
   const cli = (args: string[]) => fake.harness.behavior.runCli(args);
-  return { fake, cli, spawnCalls, closedTerminals };
+  return { fake, cli, spawnCalls, cloneCalls, closedTerminals };
 }
 
 function json(result: { stdout: string }): any {
@@ -213,12 +227,27 @@ describe("fleet CLI", () => {
     }
   });
 
-  it("spawn refuses a machine without a project source", async () => {
-    const { fake, cli } = await boot();
+  it("spawn clones a missing project source when the project has a remote", async () => {
+    const { fake, cli, spawnCalls, cloneCalls } = await boot();
     const service = fake.harness.behavior.runService("fleet-telemetry");
     try {
       await waitFor(async () => json(await cli(["fleet", "telemetry", "--json"])).length === 3);
       const result = await cli(["spawn", "--project", "proj_a", "--prompt", "hello", "--class", "portable:think", "--machine", "contabo-vps"]);
+      expect(result.exitCode).toBe(0);
+      expect(cloneCalls[0]).toMatchObject({ projectId: "proj_a", hostId: "host_vps", type: "clone" });
+      expect((spawnCalls[0]!.environment as { hostId: string }).hostId).toBe("host_vps");
+    } finally {
+      service.controller.abort();
+      await service.done;
+    }
+  });
+
+  it("spawn refuses when there is neither a project source nor a remote", async () => {
+    const { fake, cli } = await boot();
+    const service = fake.harness.behavior.runService("fleet-telemetry");
+    try {
+      await waitFor(async () => json(await cli(["fleet", "telemetry", "--json"])).length === 3);
+      const result = await cli(["spawn", "--project", "proj_noremote", "--prompt", "hello", "--class", "portable:think", "--machine", "contabo-vps"]);
       expect(result.exitCode).toBe(1);
       expect(result.stderr).toContain("No source of project");
     } finally {

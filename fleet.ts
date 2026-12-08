@@ -141,7 +141,8 @@ export const TELEMETRY_COMMAND = [
   `echo "FLEET_MEMTOTAL $MEMTOTAL_KB"`,
   `echo "FLEET_MEMAVAIL $MEMAVAIL_KB"`,
   `echo "FLEET_DISK $(df -Pk / 2>/dev/null | tail -1)"`,
-  `echo "FLEET_CHROME $(pgrep -c chrome 2>/dev/null || pgrep -c -f -i chrome 2>/dev/null || true)"`,
+  `CHROME=$(pgrep -x chrome 2>/dev/null | wc -l | tr -d ' '); if [ "$CHROME" = "0" ]; then CHROME=$(pgrep -x 'Google Chrome' 2>/dev/null | wc -l | tr -d ' '); fi`,
+  `echo "FLEET_CHROME $CHROME"`,
   `echo ${TELEMETRY_END_MARKER}`,
 ].join("\n");
 
@@ -320,10 +321,8 @@ function fallbackPlacement(state: FleetState, reason: string, scores: CandidateS
   const chosen =
     (home !== undefined && home.status === "connected" && !home.drain ? home : undefined) ??
     usable.find((host) => host.labels.includes("prod")) ??
-    usable[0] ??
-    home ??
-    state.hosts[0];
-  if (chosen === undefined) return { hostId: "", reason: `${reason}; no machines known`, scores, fallback: true };
+    usable[0];
+  if (chosen === undefined) return { hostId: "", reason: `${reason}; no usable machine`, scores, fallback: true };
   return { hostId: chosen.id, reason: `${reason}; fell back to ${chosen.name}`, scores, fallback: true };
 }
 
@@ -384,8 +383,11 @@ export function place(request: FleetRequest, state: FleetState): Placement {
           break;
         }
       }
-      if (reason === null && parsed.kind === "portable-code" && !host.projectSource && !(state.projectPortable && state.projectHasRemote)) {
-        reason = "no project source on host";
+      if (reason === null && !host.projectSource) {
+        // portable:code may be cloned on a portable project; other classes may
+        // be cloned too, except prod work which must use the real checkout.
+        const cloneable = state.projectHasRemote && (parsed.kind === "portable-code" ? state.projectPortable : parsed.kind !== "bound-prod");
+        if (!cloneable) reason = "no project source on host";
       }
       if (reason === null && request.provider !== null && host.providers !== null && !host.providers.includes(request.provider)) {
         reason = `provider ${request.provider} not installed`;

@@ -321,16 +321,40 @@ export default async function plugin(bb: BbPluginApi) {
     fleet = parsed;
   }
 
+  function compactDecision(entry: FleetDecision): FleetDecision {
+    return {
+      ...entry,
+      reason: entry.reason.slice(0, MAX_REASON),
+      request: {
+        ...entry.request,
+        needs: entry.request.needs.slice(0, 32).map((need) => need.slice(0, 120)),
+      },
+      scores: entry.scores.map((row) => ({
+        hostId: row.hostId.slice(0, 80),
+        score: row.score,
+        eliminated: row.eliminated === null ? null : row.eliminated.slice(0, 80),
+      })),
+    };
+  }
+
+  /** Keep the newest entries that still fit the 256 KB kv value cap. */
+  function fitDecisions(entries: FleetDecision[]): FleetDecision[] {
+    let list = entries.slice(Math.max(0, entries.length - FLEET_DECISIONS_MAX));
+    while (list.length > 0 && JSON.stringify(list).length > 200_000) list = list.slice(1);
+    return list;
+  }
+
   function recordDecision(entry: FleetDecision): Promise<void> {
-    fleetDecisions.push(entry);
-    if (fleetDecisions.length > FLEET_DECISIONS_MAX) {
-      fleetDecisions = fleetDecisions.slice(fleetDecisions.length - FLEET_DECISIONS_MAX);
-    }
+    fleetDecisions = fitDecisions([...fleetDecisions, compactDecision(entry)]);
     const snapshot = fleetDecisions;
     fleetWriteChain = fleetWriteChain
       .catch(() => undefined)
       .then(async () => {
-        await bb.storage.kv.set(FLEET_DECISIONS_KEY, snapshot);
+        try {
+          await bb.storage.kv.set(FLEET_DECISIONS_KEY, snapshot);
+        } catch (error) {
+          bb.log.warn(`Could not persist fleet decisions: ${String(error)}`);
+        }
       });
     return fleetWriteChain;
   }
@@ -489,7 +513,25 @@ export default async function plugin(bb: BbPluginApi) {
     };
   }
 
-  async function spawnPlaced(options: Record<string, string | boolean>): Promise<{ threadId: string; placement: Placement | null; reused: boolean }> {
+  let spawnLock: Promise<void> = Promise.resolve();
+
+  async function withSpawnLock<T>(work: () => Promise<T>): Promise<T> {
+    const previous = spawnLock;
+    let release!: () => void;
+    spawnLock = new Promise<void>((resolve) => { release = resolve; });
+    await previous;
+    try {
+      return await work();
+    } finally {
+      release();
+    }
+  }
+
+  function spawnPlaced(options: Record<string, string | boolean>) {
+    return withSpawnLock(() => spawnPlacedLocked(options));
+  }
+
+  async function spawnPlacedLocked(options: Record<string, string | boolean>): Promise<{ threadId: string; placement: Placement | null; reused: boolean }> {
     const key = typeof options.key === "string" ? options.key : null;
     if (key !== null && fleetSpawnKeys[key] !== undefined) {
       return { threadId: fleetSpawnKeys[key]!, placement: null, reused: true };
@@ -517,11 +559,16 @@ export default async function plugin(bb: BbPluginApi) {
     if (targetHostId === null) {
       environment = { type: "project-default" };
     } else {
-      const project = await bb.sdk.projects.get({ projectId });
-      const source = project.sources.find((entry) => entry.hostId === targetHostId);
+      let project = await bb.sdk.projects.get({ projectId });
+      let source = project.sources.find((entry) => entry.hostId === targetHostId);
+      if (source === undefined && project.gitRemoteUrl != null) {
+        await bb.sdk.projects.sources.add({ projectId, hostId: targetHostId, type: "clone" });
+        project = await bb.sdk.projects.get({ projectId });
+        source = project.sources.find((entry) => entry.hostId === targetHostId);
+      }
       if (source === undefined) {
         throw new Error(
-          `No source of project ${projectId} on ${targetHostId}; add one with "bb project source add ${projectId} --machine ${targetHostId} --clone"`,
+          `No source of project ${projectId} on ${targetHostId} and no git remote to clone; add one with "bb project source add ${projectId} --machine ${targetHostId} --clone"`,
         );
       }
       environment = { type: "host", hostId: targetHostId, workspace: { type: "unmanaged", path: source.path } };
@@ -594,10 +641,10 @@ export default async function plugin(bb: BbPluginApi) {
       if (signal.aborted) return;
       try {
         const sample = await probeHost(host.id, signal);
-        const previous = telemetrySamples.get(host.id);
+        const previous = telemetrySamples.get(host.id) ?? { latest: null, history: [] };
         telemetrySamples.set(host.id, {
-          latest: sample,
-          history: sample === null ? (previous?.history ?? []) : pushHistory(previous?.history ?? [], sample),
+          latest: sample ?? previous.latest,
+          history: sample === null ? previous.history : pushHistory(previous.history, sample),
         });
         if (sample === null) bb.log.warn(`Telemetry probe returned nothing for ${host.id}`);
       } catch (error) {
@@ -1690,6 +1737,8 @@ export default async function plugin(bb: BbPluginApi) {
   let shadowPlaceQueue: Promise<void> = Promise.resolve();
   bb.events.on("thread.created", ({ thread }) => {
     if (fleet.mode !== "shadow") return;
+    if (thread.originPluginId === "priority-limits") return;
+    if (fleetDecisions.some((entry) => entry.threadId === thread.id)) return;
     shadowPlaceQueue = shadowPlaceQueue.catch(() => undefined).then(async () => {
       try {
         const { placement } = await placeRequest({
