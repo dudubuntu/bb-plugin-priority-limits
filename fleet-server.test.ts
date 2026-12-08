@@ -101,6 +101,7 @@ async function boot() {
           currentHost = args.scope.hostId ?? "";
           return { id: `term_${currentHost}`, hostId: currentHost, status: "running" };
         }) as never,
+        input: (async () => ({})) as never,
         output: (async () => ({
           chunks: [{ dataBase64: Buffer.from(telemetryText(currentHost)).toString("base64"), seq: 1 }],
           nextSeq: 2,

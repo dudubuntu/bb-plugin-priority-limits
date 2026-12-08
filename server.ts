@@ -30,7 +30,6 @@ import {
 } from "./engine.js";
 import { effectivePriority, resolvePriority, rank, waitSince } from "./priority.js";
 import {
-  DEFAULT_FLEET_REGISTRY,
   TELEMETRY_COMMAND,
   TELEMETRY_END_MARKER,
   fleetHostSchema,
@@ -70,7 +69,7 @@ const THREAD_CACHE_MS = 30_000;
 const FLEET_KEY = "fleet-registry";
 const FLEET_DECISIONS_KEY = "fleet-decisions";
 const FLEET_SPAWN_KEYS_KEY = "fleet-spawn-keys";
-const FLEET_DECISIONS_MAX = 500;
+const FLEET_DECISIONS_MAX = 150;
 const FLEET_SPAWN_KEYS_MAX = 500;
 const PROVIDER_CACHE_MS = 10 * 60_000;
 const PROBE_TIMEOUT_MS = 30_000;
@@ -484,7 +483,7 @@ export default async function plugin(bb: BbPluginApi) {
         explicitMachine: request.explicitMachine,
       },
       hostId: placement.hostId,
-      reason: placement.reason,
+      reason: placement.reason.slice(0, MAX_REASON),
       fallback: placement.fallback,
       scores: placement.scores,
     };
@@ -511,17 +510,25 @@ export default async function plugin(bb: BbPluginApi) {
       key,
       record: false,
     });
-    const targetHostId = machine !== null ? await resolveHostId(machine) : placement.hostId;
-    const project = await bb.sdk.projects.get({ projectId });
-    const source = project.sources.find((entry) => entry.hostId === targetHostId);
-    if (source === undefined) {
-      throw new Error(
-        `No source of project ${projectId} on ${targetHostId}; add one with "bb project source add ${projectId} --machine ${targetHostId} --clone"`,
-      );
+    const targetHostId = machine !== null
+      ? await resolveHostId(machine)
+      : fleet.mode === "off" ? null : placement.hostId;
+    let environment: { type: "project-default" } | { type: "host"; hostId: string; workspace: { type: "unmanaged"; path: string } };
+    if (targetHostId === null) {
+      environment = { type: "project-default" };
+    } else {
+      const project = await bb.sdk.projects.get({ projectId });
+      const source = project.sources.find((entry) => entry.hostId === targetHostId);
+      if (source === undefined) {
+        throw new Error(
+          `No source of project ${projectId} on ${targetHostId}; add one with "bb project source add ${projectId} --machine ${targetHostId} --clone"`,
+        );
+      }
+      environment = { type: "host", hostId: targetHostId, workspace: { type: "unmanaged", path: source.path } };
     }
     const thread = await bb.sdk.threads.spawn({
       projectId,
-      environment: { type: "host", hostId: targetHostId, workspace: { type: "unmanaged", path: source.path } },
+      environment,
       prompt,
       ...(typeof options.title === "string" ? { title: options.title } : {}),
       ...(typeof options.provider === "string" ? { providerId: options.provider } : {}),
@@ -553,9 +560,12 @@ export default async function plugin(bb: BbPluginApi) {
       rows: 50,
       title: `fleet telemetry ${hostId}`,
       scope: { kind: "host_path", hostId, cwd: "/tmp" },
-      start: { mode: "command", command: TELEMETRY_COMMAND },
     });
     try {
+      await bb.sdk.terminals.input({
+        terminalId: session.id,
+        dataBase64: Buffer.from(`${TELEMETRY_COMMAND}\n`).toString("base64"),
+      });
       const deadline = Date.now() + PROBE_TIMEOUT_MS;
       let text = "";
       let sinceSeq: number | undefined;
